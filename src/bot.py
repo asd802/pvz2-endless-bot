@@ -238,6 +238,10 @@ class EndlessBot:
         self._last_state_ocr_at: float = 0.0
         # 最近一次识别到 IN_BATTLE 界面的时间戳（用于拦截战斗中单帧遮挡误触发 OCR 补给选卡）
         self._last_battle_seen_at: float = 0.0
+        # 连续处于 UNKNOWN 状态的起始时间戳、上次诊断日志时间与最近 OCR 摘要（防止界面卡住时静默无日志）
+        self._unknown_since: float = 0.0
+        self._last_unknown_diag_at: float = 0.0
+        self._last_unknown_ocr_text: str = ""
         # 参数热更新并发保护锁（保护 GUI 主线程热更新与后台状态机读取一致）
         self._config_lock = threading.RLock()
 
@@ -553,7 +557,12 @@ class EndlessBot:
             return BotState.ALL_CLEAR, {"hit": all_clear_hit}
 
         # 优先级 3：Boss 关前免费抽卡补给界面（优先于通用结算页，避免误判继续按钮）
-        buff_hit = self.matcher.match_any(frame, ["boss_buff_banner", "btn_buff_confirm"])
+        # 非战斗状态下对 boss_buff_banner 适当放宽至 0.70，兼容 2 位数关数切换 3 位数（如第 100 关）或微弱动效偏移
+        buff_hit = self.matcher.match(frame, "btn_buff_confirm")
+        if buff_hit is None:
+            out_of_battle = (self._battle_started_at <= 0) or (time.time() - self._last_battle_seen_at >= 2.5)
+            banner_th = min(self.matcher.default_threshold, 0.70) if out_of_battle else self.matcher.default_threshold
+            buff_hit = self.matcher.match(frame, "boss_buff_banner", threshold=banner_th)
         if buff_hit is not None:
             return BotState.BOSS_BUFF_PICK, {"hit": buff_hit}
 
@@ -590,12 +599,15 @@ class EndlessBot:
 
         # 优先级 8：所有模板均未命中时，按 2.0s 节流使用本地 OCR 兜底识别流转界面，彻底避免“漏截某个弹窗/按钮图就卡死”
         now = time.time()
+        ocr_preview = ""
         if now - self._last_state_ocr_at >= 2.0:
             self._last_state_ocr_at = now
             boxes = ocr_detect_text_boxes(frame)
             if boxes:
                 joined = " ".join(b.text for b in boxes)
-                preview_txt = joined[:60]
+                preview_txt = joined[:80]
+                ocr_preview = preview_txt
+                self._last_unknown_ocr_text = preview_txt
                 dummy_rect = Rect(0, 0, 1, 1)
                 if any(k in joined for k in ("网络异常", "重新连接", "连接超时", "登录失效")):
                     return BotState.POPUP_ERROR, {
@@ -614,23 +626,31 @@ class EndlessBot:
                     logger.info("OCR 全流程兜底识别为【选择植物卡片】界面 (OCR=%s)", preview_txt)
                     return BotState.SELECT_CARDS, {"ocr_boxes": boxes}
                 # 仅在确实已离开战斗界面超过 2.5s 后才允许 OCR 兜底触发 Boss 补给选卡，防止战斗中暂停键单帧被遮挡误判
+                boss_item_hits = sum(
+                    1
+                    for k in ("能量豆", "金卡", "紫卡", "全植物", "阳光", "换一批", "刷新", "跳过", "装扮", "小推车", "碎片", "钻石")
+                    if k in joined
+                )
                 if (now - self._last_battle_seen_at >= 2.5) and (
                     (
                         any(k in joined for k in ("上限", "溢出", "是否继续", "你选择", "已选择"))
                         and any(k in joined for k in ("确认", "确定", "继续"))
                     )
                     or (
-                        ("免费" in joined or "补给" in joined or "请选择" in joined)
-                        and any(k in joined for k in ("选择", "确认", "确定", "继续", "领取", "卡"))
+                        any(k in joined for k in ("免费", "补给", "请选择", "挑选", "选择奖励", "奖励", "换一批", "刷新", "增益", "祝福", "抽卡", "选卡"))
+                        and any(k in joined for k in ("选择", "确认", "确定", "继续", "领取", "跳过", "卡", "能量豆", "阳光", "植物", "免费", "钻石"))
                     )
+                    or boss_item_hits >= 2
                 ):
                     logger.info("OCR 全流程兜底识别为【Boss 补给选卡/二次确认】界面 (OCR=%s)", preview_txt)
                     return BotState.BOSS_BUFF_PICK, {"ocr_boxes": boxes}
                 if "开始战斗" in joined and "选择你的植物" not in joined:
                     logger.info("OCR 全流程兜底识别为【布阵准备】界面 (OCR=%s)", preview_txt)
                     return BotState.PREPARE_LAWN, {"ocr_boxes": boxes}
+            else:
+                self._last_unknown_ocr_text = ""
 
-        return BotState.UNKNOWN, {}
+        return BotState.UNKNOWN, {"ocr_text": ocr_preview}
 
     def _pause_and_alert(self, title: str, detail: str, alert_key: str, try_pause_game: bool = True) -> bool:
         """触发紧急保护：按需先暂停游戏防判负，再发送飞书纯文本通知，并等待人工决策。
@@ -1095,12 +1115,12 @@ class EndlessBot:
                     is_result_stage = (
                         card_selected
                         or confirm_taps > 0
-                        or any(k in joined_text for k in ("你选择", "已选择", "恭喜", "获得", "奖励"))
+                        or any(k in joined_text for k in ("你选择", "已选择", "恭喜获得", "获得奖励"))
                     )
                     if is_result_stage:
                         confirm_target = (ocr_confirm.cx, ocr_confirm.cy, f"OCR:{ocr_confirm.text}")
                     else:
-                        # 首次进入尚未选卡时，检测 OCR 确认按钮周围颜色亮度，避免误点灰置未激活按钮
+                        # 首次进入尚未选卡时，检测 OCR 确认按钮周围颜色饱和度，避免误点白字灰底的未激活确认按钮
                         h_img, w_img = cur_frame.shape[:2]
                         pad_r = Rect(
                             x1=max(0, ocr_confirm.rect.x1 - 16),
@@ -1109,7 +1129,7 @@ class EndlessBot:
                             y2=min(h_img, ocr_confirm.rect.y2 + 10),
                         )
                         sat, val = measure_seed_slot_hsv(cur_frame, pad_r)
-                        if sat >= 38.0 or val >= 145.0:
+                        if sat >= 45.0 and val >= 95.0:
                             confirm_target = (ocr_confirm.cx, ocr_confirm.cy, f"OCR亮起:{ocr_confirm.text}")
                         else:
                             logger.debug(
@@ -3319,9 +3339,31 @@ class EndlessBot:
                     continue
 
                 if state == BotState.UNKNOWN:
+                    now_u = time.time()
+                    if self._unknown_since <= 0:
+                        self._unknown_since = now_u
+                    elif now_u - self._unknown_since >= 10.0 and now_u - self._last_unknown_diag_at >= 15.0:
+                        self._last_unknown_diag_at = now_u
+                        probe_scores: List[str] = []
+                        for tpl_n in ("boss_buff_banner", "btn_buff_confirm", "select_cards_banner", "btn_lets_rock", "btn_next_level", "btn_pause"):
+                            if self.matcher.has_template(tpl_n):
+                                raw_m = self.matcher.match(frame, tpl_n, threshold=0.0)
+                                if raw_m is not None:
+                                    probe_scores.append(f"{tpl_n}={raw_m.score:.2f}")
+                        logger.info(
+                            "⚠ 已连续 %.0fs 未识别当前界面 (第%d关%s) | 关键模板原始分: [%s] | OCR: %s",
+                            now_u - self._unknown_since,
+                            self.current_level,
+                            " Boss关" if self.is_boss_level else "",
+                            ", ".join(probe_scores) if probe_scores else "无",
+                            self._last_unknown_ocr_text or "无文字",
+                        )
                     if not self._sleep_interruptible(poll_interval):
                         break
                     continue
+
+                self._unknown_since = 0.0
+                self._last_unknown_diag_at = 0.0
 
                 if state == BotState.POPUP_ERROR:
                     keep_going = self._pause_and_alert(
