@@ -1,0 +1,229 @@
+# 植物大战僵尸2 无尽挑战挂机脚本全局配置
+# 复制本文件为 config.yaml 后按需修改
+
+# ADB 连接配置（同时支持电脑模拟器和安卓真机）
+adb:
+  # adb 可执行文件路径；如果已加入系统 PATH 直接填 "adb"，否则填完整路径如 "D:/MuMuPlayer/shell/adb.exe"
+  adb_path: "adb"
+  # 连接方式: auto(自动发现已连接设备) | emulator(主动连接指定地址) | usb(真机USB) | wifi(真机无线调试)
+  mode: "auto"
+  # 指定设备序列号或 ip:port；留空则自动选择当前唯一在线设备，多台在线时命令行交互选择
+  # 常见模拟器参考: MuMu12="127.0.0.1:16384", MuMu6="127.0.0.1:7555", 雷电="emulator-5554" 或 "127.0.0.1:5555"
+  # 无线真机参考: "192.168.1.100:37891"
+  serial: ""
+  # 启动时自动尝试连接的模拟器/无线真机地址列表（mode=emulator 或 wifi 且 serial 为空时使用）
+  auto_connect_targets:
+    - "127.0.0.1:16384"
+    - "127.0.0.1:7555"
+    - "127.0.0.1:5555"
+  # 启动后是否让设备保持亮屏（真机挂机建议开启，退出脚本时自动恢复）
+  keep_screen_on: true
+  # 游戏包名关键字列表，用于巡检游戏是否闪退回桌面（中文版常见包名包含 pvz2 / popcap）
+  game_package_keywords:
+    - "pvz2"
+    - "popcap"
+  # 模拟点击随机偏移像素半径（防呆与更贴近人工点击）
+  tap_jitter_px: 4
+  # 操作后基础随机延迟范围（秒）
+  action_delay_range: [0.25, 0.45]
+
+# 当前使用的设备 Profile 名称（区分模拟器与不同分辨率真机，存在 profiles/<profile_name>/ 下）
+profile_name: "default_1280x720"
+
+# 飞书纯文本通知配置（自定义机器人 Webhook）
+feishu:
+  # 是否启用飞书通知
+  enabled: true
+  # 飞书群自定义机器人 Webhook 地址（必填）
+  webhook_url: ""
+  # 可选：如果飞书机器人开启了「签名校验」，填写密钥；未开启留空
+  secret: ""
+  # 可选：如果飞书机器人开启了「自定义关键词」，填写前缀关键词（如 "[PVZ2]"）
+  keyword_prefix: "[PVZ2无尽]"
+  # 同类告警最小发送间隔（秒），防止异常时刷屏
+  cooldown_sec: 60
+  # 是否在每通过 N 关或 Boss 关后发送进度播报（0 表示关闭进度播报，仅异常告警）
+  progress_report_every_n_levels: 5
+
+# 无尽挑战运行参数
+bot:
+  # 主循环截屏巡检间隔（秒）
+  poll_interval_sec: 2.0
+  # 启动时假设的起始关数（用于辅助判断每 5 关 Boss；实际也会结合界面识别自动同步）
+  start_level: 1
+  # 目标通关最终关数（中文版无尽挑战一期共 149 关；打通该关后发飞书全通通知并自动停止脚本）
+  max_level: 149
+  # 每隔几关出现 Boss 关（中文版无尽固定为 5）
+  boss_every_n_levels: 5
+  # 极简防卡死看门狗（秒）：超过此时长（默认 600 秒=10 分钟）仍未检测到任一预期流转画面，自动保存截图并发飞书告警
+  expected_screen_timeout_sec: 600
+  # 进入战斗后是否自动点二倍速（需在模板中截取未开启二倍速的按钮图）
+  auto_speed_up: true
+  # 进入战斗开局是否自动点击右侧旗子（提前来波/加速出怪；需标定 right_flag 坐标或截取 btn_right_flag 模板）
+  click_right_flag_on_start: true
+  # 仅使用固定坐标 right_flag 时，进战后延迟几秒点击右侧旗子（默认 1.5s）
+  right_flag_delay_sec: 1.5
+
+# 自动补阵配置（仅在下一关开局时巡检并补种被吃空的格子，战斗中途不重复扫描）
+lineup:
+  # 是否开启下一关开局自动补阵
+  enabled: true
+  # 是否仅在植物“被吃空/消失”时补种（true=忽略残血/开火动画，仅在纹理能量骤降为平滑空地时补种）
+  replant_only_when_empty: true
+  # 可选：跳过不补种的卡槽编号列表（例如叠种底层的瓷砖萝卜不会被吃掉，把瓷砖所在卡槽填在这里如 [8]，补阵时会自动只补上层植物）
+  ignore_replant_slots: []
+  # 可选：限定仅对指定列号（1~9）执行开局补阵（如只补前排可写 [6, 7]；留空 [] 表示全部已绑定的监控列都检查）
+  replant_columns: []
+  # 判定格子与基准植物图“匹配”的最低综合相似度（0~1，默认 0.68）
+  cell_match_threshold: 0.68
+  # 判定格子高置信度退化为“空草坪”的最低相似度（默认 0.78，防活植物误匹配）
+  empty_match_threshold: 0.78
+  # 格子中心边缘纹理能量比上限（默认 0.52；实测活植物开火/紫瓷砖多在 0.62~1.58，真正被吃空会骤降至 0.30~0.48）
+  empty_detail_ratio_max: 0.52
+  # 选卡点开始后直接进战斗（无二次静态“开始战斗”界面）时，进战后等待几秒再做开局阵型扫描（默认 5.0s 等过场动画结束可正常种植）
+  battle_start_replant_delay_sec: 5.0
+  # 战斗开局单格种植未落位（如过场动画略慢或叠种需补第二层）时的最大重试次数
+  battle_replant_max_attempts: 5
+  # 开局检出的缺损格因卡槽冷却需排队补种时，允许等待冷却的最长时间（秒，支持 Boss 关后多格同卡冷却排队补齐）
+  battle_replant_timeout_sec: 90.0
+  # 开局排队补种超时（如某植物库存归零）时是否暂停停机（false=仅发飞书提醒并继续挂机，下关获得补给后再补；true=暂停等人工）
+  pause_on_battle_replant_fail: false
+  # 单次开局最多允许自动补种的格子数；超过说明阵型大面积崩盘，触发熔断并飞书告警（默认 10，兼容 Boss 战后前两排受损）
+  max_auto_replant_cells: 10
+  # 单个格子补种失败时的最大重试次数
+  replant_retry_count: 2
+  # 补种点击后等待复检的秒数
+  replant_verify_delay_sec: 0.65
+  # 判定卡槽可用（未变灰/有库存且够阳光）的最小平均饱和度（0~255）
+  slot_ready_min_saturation: 45.0
+  # 判定卡槽可用的最小平均亮度（0~255）
+  slot_ready_min_brightness: 65.0
+
+# Boss 关专属策略（含自动抽卡、自动喂豆与能量花自动补豆）
+boss:
+  # Boss 关前抽卡补给的免费选项优先级（会优先按 templates/buff_*.png 匹配，匹配不到时使用兜底槽位）
+  buff_priority:
+    - "buff_plant_food"
+    - "buff_gold_card"
+    - "buff_purple_card"
+    - "buff_all_cards"
+    - "buff_sun"
+  # 若未截取具体补给图标模板，默认点击第几个免费补给位（从 1 开始，对应校准的 buff_slots）
+  default_buff_slot_index: 1
+  # 是否在 Boss 关自动喂能量豆
+  auto_feed_plant_food: true
+  # Boss 关一进入是否优先先喂豆（true=不等开局 5s 补阵延迟，第一时间先压制僵王）
+  boss_feed_first: true
+  # Boss 关进战后等待几秒即开始喂豆（独立于普通关，默认 2.0s）
+  boss_feed_start_delay_sec: 2.0
+  # Boss 关单局最多喂豆次数（0 表示不限制，持续喂至过关）
+  boss_max_feeds_per_level: 0
+  # Boss 关保底留豆数（默认 0=全交）
+  boss_min_keep_beans: 0
+  # 两次喂豆之间的最小冷却间隔（秒），防止短时间连点把豆全交完
+  feed_interval_sec: 4.5
+  # 喂豆后检测到豆数未减少且 [豆] 格植物疑似被吃空时，是否自动先补种该格植物
+  replant_eaten_feed_target: true
+  # 能量豆槽中心核心区判定“有豆可用”的最小亮绿像素占比（0~1，默认 0.12，已裁剪豆槽中心60%避免草坪背景干扰）
+  plant_food_green_ratio_threshold: 0.12
+  # 拖动还是点击喂豆: tap(先点能量豆再点目标格，最通用) | drag(从能量豆拖到目标格)
+  feed_action_mode: "tap"
+  # 是否启用能量花自动补豆（普通关不满即用能量花补满 + Boss 关没豆时随时应急补种）
+  enable_power_lily: true
+  # 能量花卡槽编号列表（1~8，例如 [8] 或带模仿者 [7, 8]；留空则自动读取启动采阵窗口里标定的能量花卡槽）
+  power_lily_slots: []
+  # 普通关当可用豆数 <= 此值时开始种能量花补豆（例如 5 豆槽填 4=不满即补，填 2=降到2颗及以下才开始补；填 -1=自动按目标-1）
+  normal_power_lily_trigger_at_or_below: 4
+  # 普通关战斗中自动用能量花补豆的目标颗数（0=自动补满全部校准豆槽，推荐；如需只补到指定数量可填如 4）
+  plant_food_target_reserve: 0
+  # Boss 关战斗中当可用豆数 <= 此值时立即用能量花应急补豆（默认 0=没豆时补；若想提前转冷却可改为 1）
+  boss_power_lily_trigger_at_or_below: 0
+  # 进入战斗后至少等待几秒再尝试种能量花（默认 7.0s 避开开局过场动画与卡槽锁定阶段）
+  power_lily_start_delay_sec: 7.0
+  # 两次触发种能量花的最小保护间隔（秒），防止豆子刚弹出尚未飞入豆槽时重复点击
+  power_lily_cooldown_guard_sec: 6.0
+  # 单个能量花卡槽确认种下后的独立冷却保护时长（秒），彻底杜绝冷却期内刷屏重试
+  power_lily_slot_cooldown_sec: 10.0
+  # 普通关当进度条推进到此百分比及以上时停止种能量花补豆（默认 92%，防止快过关时浪费花并拖慢结算；0=不限）
+  power_lily_stop_progress_pct: 92
+  # 种下能量花后等待豆子弹出再点击该空地拾取的延迟（秒）
+  power_lily_collect_delay_sec: 0.55
+  # 种能量花收豆期间是否临时切回 1 倍速、收完后自动恢复 2 倍速（只需有 btn_speed_off 即可自动记忆坐标切换，无需额外截取 btn_speed_on）
+  power_lily_slow_down_1x: false
+
+# 普通关按顶部波次进度条指定区间自动喂能量豆配置（不依赖旗子数量，直接测绿色条 0%~100%）
+normal_feed:
+  # 是否开启普通关按进度条区间喂豆（开启前请先在可视化界面或 3_截取按钮模板.bat 框选顶部进度条）
+  enabled: false
+  # 普通关进战后至少等待几秒再开始判断喂豆（与 Boss 关完全独立，默认 5.0s）
+  start_delay_sec: 5.0
+  # 普通关是否直接复用 Boss 喂豆格 [豆]（设为 false 时可在可视化界面单独标记普通关喂豆格 [普豆]）
+  use_boss_feed_cells: true
+  # 顶部进度条增长方向: right_to_left(默认，中文版绿色从右往左涨) | left_to_right
+  progress_direction: "right_to_left"
+  # 允许喂豆的进度百分比区间（0~100，支持单段 [50, 95] 或多段 [[35, 55], [75, 95]]，与旗子数量无关）
+  progress_ranges:
+    - [50, 95]
+  # 连续命中目标进度区间几次才确认触发喂豆（默认 2 帧防跳变）
+  progress_confirm_frames: 2
+  # 每个喂豆区域单局最多喂几次（默认 1=每个划定区域各自喂 1 次，避免第一段把后面区域的豆全交完；0=按单局总上限）
+  feeds_per_range: 1
+  # 普通关单局最多喂豆总次数（0 表示不额外限制总次数，完全按【划定区域数 × 每区域喂豆数】执行）
+  max_feeds_per_level: 0
+  # 普通关两次喂豆之间的最小冷却间隔（秒）
+  feed_interval_sec: 8.0
+  # 普通关喂豆时至少在豆槽保留几颗豆不交（0 表示有豆就喂；设为 1 表示保底留 1 颗）
+  min_keep_beans: 0
+
+# 防线安全监控与受损重开配置
+safety:
+  # 是否监控左侧 5 行小推车状态
+  monitor_lawnmowers: true
+  # 判定某行小推车存在的最低相似度（与启动基准对比；真推车开走通常低于 0.45，默认 0.52 兼顾抗特效波动）
+  lawnmower_match_threshold: 0.52
+  # 连续几次巡检命中某行小推车消失才确认触发重开（默认 3 次，防第3行「一大波僵尸」横幅、阳光飞过或特效单帧误判）
+  mower_confirm_frames: 3
+  # 战斗中一旦发现小推车减少，是否先暂停（若开启 restart_on_mower_loss 则走自动重开计数）
+  pause_on_mower_loss: true
+  # 战斗中重点监控受损即重开的列号列表（1~9，从左到右：1=最左靠小推车，9=最右出怪口）
+  # 默认 [2] 表示靠近房子的倒数第 2 列（后排防线被突破就重开；右侧前排允许被吃空，留到下一关开局自动补种）
+  watch_damage_columns: [2]
+  # 战斗中判定监控列植物受损/缺失的相似度阈值（低于此值视为疑似受损，默认比局间略宽松以抗子弹动画干扰）
+  battle_cell_damage_threshold: 0.48
+  # 后排监控列受损是否必须同时满足低纹理能量比（true=过滤开火/紫瓷砖特效误判重开，强烈推荐）
+  battle_damage_require_low_detail: true
+  # 连续几次巡检命中受损才确认触发重开（默认 2 次，避免单帧子弹或僵尸遮挡误判）
+  damage_confirm_frames: 2
+  # 单关允许连续未通过自动重开的最大次数；连续达到此次数后退回本关开始界面暂停并发飞书通知人工处理
+  max_consecutive_level_retries: 5
+  # 小推车触发或单关超时时，是否也纳入同一套“重开本关 + 连续5次未通过回开始界面发飞书”机制
+  restart_on_mower_loss: true
+  restart_on_timeout: true
+  # 重开本关方式: pause_restart(点暂停->重新开始->确认，推荐) | force_stop(杀后台重启游戏)
+  restart_method: "pause_restart"
+  # 模板匹配默认置信度阈值（各按钮界面识别）
+  template_match_threshold: 0.80
+
+# 主线指定困难关循环刷满「本周盆栽：10/10」配置（脚本 2）
+zen_farm:
+  # 结算画面识别整行「本周盆栽：10/10」（templates/zen_pot_full.png）的匹配阈值（建议 0.88~0.92，防止 1/10~9/10 误判）
+  pot_full_match_threshold: 0.90
+  # 结算画面弹出后等待文字完全显示的秒数
+  settlement_wait_sec: 1.5
+  # 普通主线关战斗中是否自动点击拾取草坪掉落的阳光
+  auto_collect_sun: true
+  # 战斗中是否对标记了 [B] 的格子自动喂能量豆加快通关速度
+  auto_feed_plant_food: false
+  # 自动喂豆最小冷却间隔（秒）
+  feed_interval_sec: 5.0
+  # 极简防卡死看门狗（秒）：超过此时长（默认 600 秒=10 分钟）未检测到预期流转画面则发飞书通知
+  expected_screen_timeout_sec: 600
+  # 闯关失败是否按正常重新开始继续刷（true=自动重开不打扰；false=失败直接暂停发飞书）
+  retry_on_defeat: true
+  # 闯关失败连续多少次后才发飞书告警（0 表示不限次数，始终自动重开，仅由 10 分钟看门狗兜底）
+  max_consecutive_defeats: 0
+
+# 日志配置
+logging:
+  level: "INFO"
+  file: "logs/pvz2_bot.log"

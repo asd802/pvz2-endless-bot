@@ -1,0 +1,26 @@
+# 本地运行配置（含飞书 Webhook / Secret 等敏感信息，严禁提交）
+config.yaml
+
+# 各设备个人校准数据、模板截图、阵型快照与底图
+profiles/
+
+# 运行日志与诊断截图
+logs/
+
+# 本地缓存与临时工具目录
+tools/.current_profile.txt
+tools/platform-tools/
+
+# Python 编译缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+
+# IDE 与系统文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
