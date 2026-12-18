@@ -557,11 +557,11 @@ class EndlessBot:
             return BotState.ALL_CLEAR, {"hit": all_clear_hit}
 
         # 优先级 3：Boss 关前免费抽卡补给界面（优先于通用结算页，避免误判继续按钮）
-        # 非战斗状态下对 boss_buff_banner 适当放宽至 0.70，兼容 2 位数关数切换 3 位数（如第 100 关）或微弱动效偏移
+        # 非战斗状态下对 boss_buff_banner 适当放宽至 0.65，兼容 3 位数关数（如 100/115 关）或微弱动效偏移（实测 0.69）
         buff_hit = self.matcher.match(frame, "btn_buff_confirm")
         if buff_hit is None:
             out_of_battle = (self._battle_started_at <= 0) or (time.time() - self._last_battle_seen_at >= 2.5)
-            banner_th = min(self.matcher.default_threshold, 0.70) if out_of_battle else self.matcher.default_threshold
+            banner_th = min(self.matcher.default_threshold, 0.65) if out_of_battle else self.matcher.default_threshold
             buff_hit = self.matcher.match(frame, "boss_buff_banner", threshold=banner_th)
         if buff_hit is not None:
             return BotState.BOSS_BUFF_PICK, {"hit": buff_hit}
@@ -628,11 +628,12 @@ class EndlessBot:
                 # 仅在确实已离开战斗界面超过 2.5s 后才允许 OCR 兜底触发 Boss 补给选卡，防止战斗中暂停键单帧被遮挡误判
                 boss_item_hits = sum(
                     1
-                    for k in ("能量豆", "金卡", "紫卡", "全植物", "阳光", "换一批", "刷新", "跳过", "装扮", "小推车", "碎片", "钻石")
+                    for k in ("能量豆", "金卡", "紫卡", "全植物", "额外阳光", "阳光", "战术黄瓜", "换一批", "刷新", "跳过", "装扮", "小推车", "碎片", "钻石")
                     if k in joined
                 )
                 if (now - self._last_battle_seen_at >= 2.5) and (
-                    (
+                    any(k in joined for k in ("选择你想带上场的能力", "带上场的能力", "上场的能力", "选择你想带"))
+                    or (
                         any(k in joined for k in ("上限", "溢出", "是否继续", "你选择", "已选择"))
                         and any(k in joined for k in ("确认", "确定", "继续"))
                     )
