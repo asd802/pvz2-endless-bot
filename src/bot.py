@@ -1355,45 +1355,42 @@ class EndlessBot:
 
         prev = self._last_stable_progress
         if prev is None:
-            # 首次读数：若开局头 10 秒就出现超过 65% 的离谱高值，等下一帧二次确认
-            if raw_pct > 65.0 and (time.time() - self._battle_started_at < 10.0):
+            # 首次读数：若出现超过 25% 的较高值，要求连续 2 帧接近才确认，防止开局遮挡或特效误锁高值
+            if raw_pct > 25.0:
                 if self._pending_progress_spike is not None and abs(raw_pct - self._pending_progress_spike) <= 15.0:
-                    self._last_stable_progress = raw_pct
+                    self._last_stable_progress = min(raw_pct, self._pending_progress_spike)
                     self._pending_progress_spike = None
-                    return raw_pct
+                    return self._last_stable_progress
                 self._pending_progress_spike = raw_pct
                 return None
             self._last_stable_progress = raw_pct
             return raw_pct
 
-        # 单关内波次进度原则上只增不减：遇遮挡导致明显倒退（低于 prev - 3%）时先保持 prev，连续 3 帧偏低才回退
-        if raw_pct < prev - 3.0:
+        # 单关内波次进度严格单调不减（仅在新关/重开重置）：遇大波横幅/旗帜遮挡读出 3.5%/5.7% 时始终保持 prev，
+        # 彻底杜绝 99.1% 倒退回 3.5% 绕过 >=92% 停补能量花保护
+        if raw_pct < prev:
             self._progress_drop_streak += 1
-            if self._progress_drop_streak < 3:
-                logger.debug(
-                    "进度条疑似瞬态遮挡回落 %.1f%% -> %.1f%%（保持稳定值，连续 %d/3）",
-                    prev,
-                    raw_pct,
-                    self._progress_drop_streak,
-                )
-                return prev
-            self._progress_drop_streak = 0
-            self._last_stable_progress = raw_pct
-            return raw_pct
+            logger.debug(
+                "进度条疑似遮挡回落 %.1f%% -> %.1f%%（保持单调高水位，连续 %d 帧）",
+                prev,
+                raw_pct,
+                self._progress_drop_streak,
+            )
+            return prev
         self._progress_drop_streak = 0
 
-        # 过滤极端单帧暴涨（二倍速清大波正常可能一次涨 20~35%，仅对 > 35% 的离谱突跳要求双帧确认）
-        if raw_pct - prev > 35.0:
+        # 过滤极端单帧暴涨（对 > 30% 的离谱突跳要求连续 2 帧确认防误喂）
+        if raw_pct - prev > 30.0:
             if self._pending_progress_spike is not None and abs(raw_pct - self._pending_progress_spike) <= 18.0:
-                self._last_stable_progress = raw_pct
+                self._last_stable_progress = min(raw_pct, self._pending_progress_spike)
                 self._pending_progress_spike = None
-                return raw_pct
+                return self._last_stable_progress
             self._pending_progress_spike = raw_pct
             logger.debug("进度条单帧突跳 %.1f%% -> %.1f%%，等待下帧复核防误喂", prev, raw_pct)
             return prev
 
         self._pending_progress_spike = None
-        self._last_stable_progress = max(prev, raw_pct) if raw_pct >= prev - 3.0 else raw_pct
+        self._last_stable_progress = max(prev, raw_pct)
         return self._last_stable_progress
 
     def _is_level_ending_or_not_battle(self, frame: np.ndarray) -> bool:
@@ -1919,35 +1916,50 @@ class EndlessBot:
                 )
             return frame
 
-        # 步骤 2.5：种植前强制双帧复检豆槽（等待 0.35s 重截一帧），彻底杜绝开局豆槽滑入/单帧遮挡误把满豆判为缺豆
-        time.sleep(0.35)
-        verify_frame = self.adb.screencap_fast()
-        if self._is_level_ending_or_not_battle(verify_frame):
-            logger.info("能量豆复检阶段检测到关卡已结束或非战斗画面，取消种植能量花")
-            return verify_frame
-        if auto_speed and self.matcher.has_template("btn_speed_off"):
-            v_speed_off = self.matcher.match(verify_frame, "btn_speed_off")
-            if v_speed_off is not None and self._speed_up_attempts < 4:
-                self._speed_btn_pt = (v_speed_off.cx, v_speed_off.cy)
-                logger.info("能量豆复检阶段检测到仍未处于二倍速，取消本次种花等待加速就绪")
-                return verify_frame
+        # 步骤 2.5：种植前强制 3 帧跨 0.90s 逐槽取最大值复检豆槽（抗流光扫槽/掉落阳光短暂遮挡/野豆飞行入槽），彻底杜绝满豆误放花
+        entry_frame = frame
+        verify_frames: List[np.ndarray] = [entry_frame]
+        all_ratios: List[List[float]] = [ratios]
+        latest_verify = entry_frame
+        for v_step in range(2):
+            time.sleep(0.45)
+            if self._is_stopped():
+                return latest_verify
+            vf = self.adb.screencap_fast()
+            latest_verify = vf
+            if self._is_level_ending_or_not_battle(vf):
+                logger.info("能量豆复检阶段检测到关卡已结束或非战斗画面，取消种植能量花")
+                return vf
+            if auto_speed and self.matcher.has_template("btn_speed_off"):
+                v_speed_off = self.matcher.match(vf, "btn_speed_off")
+                if v_speed_off is not None and self._speed_up_attempts < 4:
+                    self._speed_btn_pt = (v_speed_off.cx, v_speed_off.cy)
+                    logger.info("能量豆复检阶段检测到仍未处于二倍速，取消本次种花等待加速就绪")
+                    return vf
+            vr = measure_plant_food_ratios(vf, self.profile.plant_food_rects)
+            verify_frames.append(vf)
+            all_ratios.append(vr)
+            # 逐槽取迄今最高绿占比：只要任一帧某槽亮起即确认该槽有豆（彻底拦截流光依次扫过各槽导致的连续误判）
+            merged_now = [max(r_list[i] for r_list in all_ratios) for i in range(max_pf_slots)]
+            merged_cnt = sum(1 for r in merged_now if r >= green_threshold)
+            self._last_pf_count = merged_cnt
+            if merged_cnt >= max_pf_slots:
+                self._normal_lily_refilling = False
+                logger.info(
+                    "第 %d 关能量豆第 %d 帧复检已满豆 (%d -> %d/%d 颗, 逐槽峰值=%s)，已拦截满豆误种能量花",
+                    self.current_level,
+                    v_step + 2,
+                    pf_count,
+                    merged_cnt,
+                    max_pf_slots,
+                    merged_now,
+                )
+                return vf
 
-        ratios2 = measure_plant_food_ratios(verify_frame, self.profile.plant_food_rects)
+        verify_frame = latest_verify
+        ratios2 = [max(r_list[i] for r_list in all_ratios) for i in range(max_pf_slots)]
         pf_count2 = sum(1 for r in ratios2 if r >= green_threshold)
         self._last_pf_count = pf_count2
-
-        if pf_count2 >= max_pf_slots:
-            self._normal_lily_refilling = False
-            logger.info(
-                "第 %d 关能量豆二次复检已满豆 (%d -> %d/%d 颗, ratios=%s -> %s)，已拦截误种能量花",
-                self.current_level,
-                pf_count,
-                pf_count2,
-                max_pf_slots,
-                ratios,
-                ratios2,
-            )
-            return verify_frame
 
         if self.is_boss_level:
             confirmed_need = pf_count2 <= boss_trigger
@@ -1957,30 +1969,27 @@ class EndlessBot:
                 confirmed_need = False
             else:
                 confirmed_need = self._normal_lily_refilling or (pf_count2 <= normal_trigger)
-                # 仅在双帧均确认低于起补阈值后才锁存滞回补豆状态，防止单帧误判锁死补豆
+                # 仅在 3 帧逐槽均确认低于起补阈值后才锁存滞回补豆状态，防止遮挡误判锁死补豆
                 if confirmed_need and pf_count2 <= normal_trigger:
                     self._normal_lily_refilling = True
 
         if not confirmed_need:
             logger.info(
-                "第 %d 关能量豆二次复检已充足 (%d -> %d/%d 颗, ratios=%s -> %s)，取消种植能量花",
+                "第 %d 关能量豆 3 帧复检已充足 (%d -> %d/%d 颗, 逐槽峰值=%s)，取消种植能量花",
                 self.current_level,
                 pf_count,
                 pf_count2,
                 max_pf_slots,
-                ratios,
                 ratios2,
             )
             return verify_frame
 
-        # 留存种花前首帧（与后续 verify_frame / before_plant_frame 共同构成种花前多帧绿植基线，零额外截屏成本）
-        entry_frame = frame
-        # 使用复检后的最新清晰帧继续判断卡槽与种植，并打印双帧实测占比便于排查
+        # 使用复检后的最新清晰帧继续判断卡槽与种植，并打印 3 帧逐槽峰值占比便于排查
         frame = verify_frame
         pf_count = pf_count2
         now = time.time()
         logger.info(
-            "第 %d 关双帧确认能量豆不足 (%d/%d 颗, 阈值=%.2f, 复检各槽=%s)，准备种植能量花补豆",
+            "第 %d 关 3 帧确认能量豆不足 (%d/%d 颗, 阈值=%.2f, 逐槽峰值=%s)，准备种植能量花补豆",
             self.current_level,
             pf_count2,
             max_pf_slots,
@@ -2081,6 +2090,23 @@ class EndlessBot:
                 self._speed_btn_pt = (hit_off.cx, hit_off.cy)
                 self.adb.tap(hit_off.cx, hit_off.cy, delay=False)
                 logger.info("第 %d 关：收豆结束，已自动恢复二倍速", self.current_level)
+
+        # 临门最后 0ms 校验：若刚才切 1x 期间野豆刚好入槽或遮挡解除导致已满豆/达标，立即取消种花并恢复 2x
+        pre_tap_ratios = measure_plant_food_ratios(latest_frame, self.profile.plant_food_rects)
+        pre_tap_merged = [max(ratios2[i], pre_tap_ratios[i]) for i in range(max_pf_slots)]
+        pre_tap_cnt = sum(1 for r in pre_tap_merged if r >= green_threshold)
+        self._last_pf_count = pre_tap_cnt
+        if pre_tap_cnt >= max_pf_slots or (not self.is_boss_level and pre_tap_cnt >= effective_target):
+            self._normal_lily_refilling = False
+            logger.info(
+                "第 %d 关临门复检能量豆已充足 (%d/%d 颗, 逐槽峰值=%s)，取消种植能量花并避免浪费",
+                self.current_level,
+                pre_tap_cnt,
+                max_pf_slots,
+                pre_tap_merged,
+            )
+            _restore_2x_after_lily(latest_frame)
+            return latest_frame
 
         before_plant_frame = latest_frame
         planted_cell_rect = None
@@ -2208,8 +2234,8 @@ class EndlessBot:
             x2=min(self.profile.screen_width - 4, lawn.x2 + int(cell_w * 0.28)),
             y2=min(self.profile.screen_height - 4, lawn.y2 - 4),
         )
-        # 收集种花前多帧参考图（涵盖 0.35~0.70s 己方植物摇摆与射击动画）及己方已种植阵型格矩形，彻底压制第 5 列射手误报
-        pre_frames = [entry_frame, verify_frame, before_plant_frame]
+        # 收集种花前多帧参考图（涵盖 0.90~1.25s 己方植物摇摆与射击动画）及己方已种植阵型格矩形，彻底压制第 5 列射手误报
+        pre_frames = list(verify_frames) + [before_plant_frame]
         occupied_rects: List[Rect] = []
         if snapshot is not None and hasattr(snapshot, "cells") and snapshot.cells:
             for spec in snapshot.cells.values():
