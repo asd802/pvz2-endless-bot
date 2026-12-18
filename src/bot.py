@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 from dataclasses import dataclass
@@ -2415,7 +2416,7 @@ class EndlessBot:
             max_pf_slots,
         )
 
-        # 阶段 0（花心蹲点抢收）：1x 模式下能量花约 1.1~1.3s 才弹出豆子（含约 0.35s ADB 启动延迟，故在 t=+0.82s 起扫正好命中出豆瞬间）
+        # 阶段 0（花心出豆弧线蹲点抢收）：实测能量花绽放时豆子均向右上方弹出（Δx≈+80~+135, Δy≈-55~-105，第 1 行贴顶约平飞）
         in_1x_mode = (
             (not auto_speed)
             or temp_slowed_for_lily
@@ -2423,19 +2424,25 @@ class EndlessBot:
         )
         collect_delay = float(self.boss_cfg.get("power_lily_collect_delay_sec", 0.55))
         if in_1x_mode:
-            phase0_target = min(max(0.82, collect_delay), 1.05)
+            phase0_target = min(max(0.95, collect_delay), 1.12)
             max_track_cycles = 9
             max_track_sec = 6.2
         else:
-            phase0_target = min(max(0.35, collect_delay), 0.50)
+            phase0_target = min(max(0.40, collect_delay), 0.55)
             max_track_cycles = 6
             max_track_sec = 3.8
         rem_wait = phase0_target - (time.time() - plant_ts)
         if rem_wait > 0.02:
             time.sleep(rem_wait)
-        p0_x1, p0_y1 = _clamp_pt(cx - 105, cy - 28)
-        p0_x2, p0_y2 = _clamp_pt(cx + 115, cy + 28)
-        self.adb.swipe(p0_x1, p0_y1, p0_x2, p0_y2, duration_ms=135, delay=False)
+        if pr == 0:
+            # 第 1 行贴近草坪顶边，出豆沿水平略上弧线飞出
+            p0_x1, p0_y1 = _clamp_pt(cx - 50, cy + 12)
+            p0_x2, p0_y2 = _clamp_pt(cx + 135, cy - 12)
+        else:
+            # 第 2~5 行沿实测右上方出豆弧线直接斜切拦截
+            p0_x1, p0_y1 = _clamp_pt(cx - 45, cy - 8)
+            p0_x2, p0_y2 = _clamp_pt(cx + 135, cy - 82)
+        self.adb.swipe(p0_x1, p0_y1, p0_x2, p0_y2, duration_ms=125, delay=False)
 
         after_count = pf_count
         level_ended_midway = False
@@ -2444,6 +2451,10 @@ class EndlessBot:
         prev_pts: List[Tuple[int, int]] = []
         prev2_pts: List[Tuple[int, int]] = []
         prev_cap_ts: float = 0.0
+        # 记录连续锁定同一颗豆子的前两帧坐标与连击次数，用于 3 点圆弧曲率补偿 + 垂直拦网/曲率滑切交替拦截
+        last_tracked_prev: Optional[Tuple[int, int]] = None
+        last_tracked_cur: Optional[Tuple[int, int]] = None
+        matched_track_streak: int = 0
         static_false_pts: List[Tuple[int, int]] = []
         swiped_miss_pts: List[Tuple[int, int]] = []
         fallback_swept = False
@@ -2486,6 +2497,7 @@ class EndlessBot:
                 template_matcher=self.matcher,
                 pre_frames=pre_frames,
                 occupied_rects=occupied_rects,
+                prefer_near_anchor=(cycle == 1),
             )
 
             if bean_pts:
@@ -2532,46 +2544,117 @@ class EndlessBot:
                                     matched_cur = pt
                                     matched_prev = pp
 
-                # 步骤 C：执行带双向余量（后延 55px 防折返反弹 + 前伸 165~260px 追击）的高速过点滑切
+                # 步骤 C：3 点圆弧曲率补偿 + 垂直拦网/曲率滑切交替拦截（彻底根治转弯绕圈豆子从切线外侧逃脱）
                 if matched_cur is not None and matched_prev is not None:
                     bx, by = _clamp_pt(matched_cur[0], matched_cur[1])
                     dx = float(bx - matched_prev[0])
                     dy = float(by - matched_prev[1])
                     move_dist = max(1.0, (dx * dx + dy * dy) ** 0.5)
-                    ux, uy = dx / move_dist, dy / move_dist
                     vx, vy = dx / dt, dy / dt
-                    # 起点设在豆子后方 55px（兼容豆子刚触边折返），终点沿真实速度前伸 0.50s（至少 165px）
-                    sx_raw = bx - ux * 55.0
-                    sy_raw = by - uy * 55.0
-                    lead_len = max(165.0, min(260.0, ((vx * 0.50) ** 2 + (vy * 0.50) ** 2) ** 0.5 + 45.0))
-                    ex_raw = bx + ux * lead_len
-                    ey_raw = by + uy * lead_len
-                    sw_x1, sw_y1 = _clamp_pt(int(round(sx_raw)), int(round(sy_raw)))
-                    sw_x2, sw_y2 = _clamp_pt(int(round(ex_raw)), int(round(ey_raw)))
-                    action_desc = f"真轨迹过点滑切 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2}) [源={matched_prev}->{matched_cur}]"
-                    self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=130, delay=False)
+                    spd = max(1.0, (vx * vx + vy * vy) ** 0.5)
+
+                    # 若连续 3 帧锁定同一颗豆子，估算角速度并按 0.55*Δθ 补偿未来 0.4s 的弧线转弯方向
+                    turn_deg = 0.0
+                    cvx, cvy = vx, vy
+                    is_same_track = (
+                        last_tracked_cur is not None
+                        and last_tracked_prev is not None
+                        and ((matched_prev[0] - last_tracked_cur[0]) ** 2 + (matched_prev[1] - last_tracked_cur[1]) ** 2)
+                        <= 25 * 25
+                    )
+                    if is_same_track:
+                        matched_track_streak += 1
+                        ang1 = math.atan2(
+                            float(last_tracked_cur[1] - last_tracked_prev[1]),
+                            float(last_tracked_cur[0] - last_tracked_prev[0]),
+                        )
+                        ang2 = math.atan2(dy, dx)
+                        dth = (ang2 - ang1 + math.pi) % (2.0 * math.pi) - math.pi
+                        if math.radians(8.0) <= abs(dth) <= math.radians(105.0):
+                            turn_adj = max(-math.radians(55.0), min(math.radians(55.0), dth * 0.55))
+                            cos_a, sin_a = math.cos(turn_adj), math.sin(turn_adj)
+                            cvx = vx * cos_a - vy * sin_a
+                            cvy = vx * sin_a + vy * cos_a
+                            turn_deg = math.degrees(turn_adj)
+                    else:
+                        matched_track_streak = 1
+
+                    last_tracked_prev = matched_prev
+                    last_tracked_cur = matched_cur
+                    cux, cuy = cvx / spd, cvy / spd
+
+                    # 1x 模式奇数连击（首遇未知转弯的 R2 与 R4）用垂直拦网覆盖左右 ±95px 曲率，偶数连击用曲率过点滑切覆盖任意 ADB 延迟抖动；2x 反之
+                    use_wiper = (matched_track_streak % 2 == 1) if in_1x_mode else (matched_track_streak % 2 == 0)
+                    curv_note = f",弯{turn_deg:+.0f}°" if abs(turn_deg) >= 1.0 else ""
+                    if use_wiper:
+                        lead_t = 0.40 if in_1x_mode else 0.35
+                        pred_x = bx + cvx * lead_t
+                        pred_y = by + cvy * lead_t
+                        perp_x, perp_y = -cuy, cux
+                        sw_x1, sw_y1 = _clamp_pt(int(round(pred_x - perp_x * 95.0)), int(round(pred_y - perp_y * 95.0)))
+                        sw_x2, sw_y2 = _clamp_pt(int(round(pred_x + perp_x * 95.0)), int(round(pred_y + perp_y * 95.0)))
+                        action_desc = (
+                            f"曲率垂直拦网 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2}) "
+                            f"[源={matched_prev}->{matched_cur}{curv_note}]"
+                        )
+                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=115, delay=False)
+                    else:
+                        sx_raw = bx - cux * 45.0
+                        sy_raw = by - cuy * 45.0
+                        lead_len = max(165.0, min(260.0, spd * 0.55 + 55.0))
+                        ex_raw = bx + cux * lead_len
+                        ey_raw = by + cuy * lead_len
+                        sw_x1, sw_y1 = _clamp_pt(int(round(sx_raw)), int(round(sy_raw)))
+                        sw_x2, sw_y2 = _clamp_pt(int(round(ex_raw)), int(round(ey_raw)))
+                        action_desc = (
+                            f"曲率过点滑切 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2}) "
+                            f"[源={matched_prev}->{matched_cur}{curv_note}]"
+                        )
+                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=125, delay=False)
                     swiped_miss_pts.append((bx, by))
-                elif (
-                    len(active_pts) >= 2
-                    and ((active_pts[0][0] - active_pts[1][0]) ** 2 + (active_pts[0][1] - active_pts[1][1]) ** 2) <= 420 * 420
-                ):
-                    # 第 1 轮或尚无明确轨迹时，若存在 2 个有效候选，直接过点连扫两个候选（两端各外延 30px）
-                    p1x, p1y = _clamp_pt(active_pts[0][0], active_pts[0][1])
-                    p2x, p2y = _clamp_pt(active_pts[1][0], active_pts[1][1])
-                    dd = max(1.0, ((p2x - p1x) ** 2 + (p2y - p1y) ** 2) ** 0.5)
-                    ux, uy = (p2x - p1x) / dd, (p2y - p1y) / dd
-                    sw_x1, sw_y1 = _clamp_pt(int(round(p1x - ux * 30.0)), int(round(p1y - uy * 30.0)))
-                    sw_x2, sw_y2 = _clamp_pt(int(round(p2x + ux * 30.0)), int(round(p2y + uy * 30.0)))
-                    action_desc = f"双候选过点连扫 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
-                    self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=135, delay=False)
                 else:
-                    # 单有效候选且无可靠速度：以豆子本体为中心执行 190px 宽扫
-                    bx, by = _clamp_pt(active_pts[0][0], active_pts[0][1])
-                    sw_x1, sw_y1 = _clamp_pt(bx - 95, by - 18)
-                    sw_x2, sw_y2 = _clamp_pt(bx + 95, by + 18)
-                    action_desc = f"中心过点宽扫 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
-                    self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=130, delay=False)
-                    swiped_miss_pts.append((bx, by))
+                    # 未形成连续轨迹时重置曲率连击状态；第 1 轮优先围绕刚出花的近花候选拦截，避免被远处首波起射干扰带偏
+                    last_tracked_prev = None
+                    last_tracked_cur = None
+                    matched_track_streak = 0
+                    p0_near_flower = (
+                        cycle == 1
+                        and ((active_pts[0][0] - cx) ** 2 + (active_pts[0][1] - cy) ** 2) <= 260 * 260
+                    )
+                    p1_near_p0 = (
+                        len(active_pts) >= 2
+                        and ((active_pts[0][0] - active_pts[1][0]) ** 2 + (active_pts[0][1] - active_pts[1][1]) ** 2)
+                        <= (280 * 280 if p0_near_flower else 420 * 420)
+                    )
+                    if p0_near_flower and not p1_near_p0:
+                        # 第 1 轮仅首候选在花旁、其余候选为远处首波噪点：沿「花心 -> 首候选」外抛方向垂直+前伸拦截
+                        bx, by = _clamp_pt(active_pts[0][0], active_pts[0][1])
+                        fdx, fdy = float(bx - cx), float(by - cy)
+                        fdist = max(1.0, (fdx * fdx + fdy * fdy) ** 0.5)
+                        fux, fuy = fdx / fdist, fdy / fdist
+                        sw_x1, sw_y1 = _clamp_pt(int(round(bx - fux * 45.0)), int(round(by - fuy * 45.0)))
+                        sw_x2, sw_y2 = _clamp_pt(int(round(bx + fux * 135.0)), int(round(by + fuy * 135.0)))
+                        action_desc = f"首轮近花外抛拦截 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
+                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=125, delay=False)
+                        swiped_miss_pts.append((bx, by))
+                    elif len(active_pts) >= 2 and p1_near_p0:
+                        # 存在 2 个距离合理的有效候选时，过点连扫两端各外延 35px
+                        p1x, p1y = _clamp_pt(active_pts[0][0], active_pts[0][1])
+                        p2x, p2y = _clamp_pt(active_pts[1][0], active_pts[1][1])
+                        dd = max(1.0, ((p2x - p1x) ** 2 + (p2y - p1y) ** 2) ** 0.5)
+                        ux, uy = (p2x - p1x) / dd, (p2y - p1y) / dd
+                        sw_x1, sw_y1 = _clamp_pt(int(round(p1x - ux * 35.0)), int(round(p1y - uy * 35.0)))
+                        sw_x2, sw_y2 = _clamp_pt(int(round(p2x + ux * 35.0)), int(round(p2y + uy * 35.0)))
+                        action_desc = f"双候选过点连扫 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
+                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=130, delay=False)
+                    else:
+                        # 单有效候选且无可靠速度：以豆子本体为中心执行 190px 宽扫
+                        bx, by = _clamp_pt(active_pts[0][0], active_pts[0][1])
+                        sw_x1, sw_y1 = _clamp_pt(bx - 95, by - 18)
+                        sw_x2, sw_y2 = _clamp_pt(bx + 95, by + 18)
+                        action_desc = f"中心过点宽扫 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
+                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=125, delay=False)
+                        swiped_miss_pts.append((bx, by))
 
                 logger.info(
                     "第 %d 关全图捕豆第 %d 轮 (t=+%.2fs)：检出 %s -> %s",

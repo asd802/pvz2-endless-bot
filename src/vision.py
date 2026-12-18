@@ -233,6 +233,7 @@ def find_dropped_plant_food_points(
     template_matcher: Optional["TemplateMatcher"] = None,
     pre_frames: Optional[List[np.ndarray]] = None,
     occupied_rects: Optional[List[Rect]] = None,
+    prefer_near_anchor: bool = False,
 ) -> List[Tuple[int, int]]:
     """在全草坪范围内精准定位掉落/高速跑动的能量豆实时坐标（融合可选模板 + 多帧绿植背景扣除 + 阵型格降权 + 帧间运动差分）。
 
@@ -412,8 +413,17 @@ def find_dropped_plant_food_points(
             occupied_weight = 0.18
 
         dist = float(((cx - ax) ** 2 + (cy - ay) ** 2) ** 0.5)
-        # 仅保留轻微轨迹连续性加权（至多 1.25 倍），彻底取消强距离惩罚，保证全图任何位置的豆子都能排第 1
-        continuity_bonus = 1.0 + 0.25 / (1.0 + dist / 220.0)
+        if prefer_near_anchor and anchor is not None:
+            # 第 1 轮出豆瞬间（t≈1.5s）豆子物理上必在能量花附近 240px 内，强力优先近花目标并压制开局首波远处起射/僵尸干扰
+            if dist <= 240.0:
+                continuity_bonus = 2.6 - 0.6 * (dist / 240.0)
+            elif dist <= 360.0:
+                continuity_bonus = 1.15
+            else:
+                continuity_bonus = 0.35
+        else:
+            # 后续全图追踪轮仅保留轻微轨迹连续性加权（至多 1.25 倍），保证豆子跑到全图任何位置都能排第 1
+            continuity_bonus = 1.0 + 0.25 / (1.0 + dist / 220.0)
 
         score = (
             (core_px * 2.4 + area * 0.35)
