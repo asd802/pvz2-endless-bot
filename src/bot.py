@@ -763,11 +763,24 @@ class EndlessBot:
             return frame
 
         cur_scope = "boss" if self.is_boss_level else "normal"
-        active_rules = [
+        scope_rules = [
             rule
             for rule in self.world_cfg.card_swap_rules
             if rule.enabled and rule.scope in (cur_scope, "always")
         ]
+        active_rules = [r for r in scope_rules if self.current_level >= max(1, int(r.min_level))]
+        deferred_rules = [r for r in scope_rules if self.current_level < max(1, int(r.min_level))]
+        if deferred_rules:
+            sample = ", ".join(
+                f"槽#{r.slot_index}({r.card_name or '坐标'})>=第{max(1, int(r.min_level))}关"
+                for r in deferred_rules[:3]
+            )
+            logger.info(
+                "第 %d 关选卡换卡暂未达到起效关数，跳过 %d 条规则：%s",
+                self.current_level,
+                len(deferred_rules),
+                sample,
+            )
         if not active_rules:
             return frame
 
@@ -878,24 +891,30 @@ class EndlessBot:
                 except (TypeError, ValueError):
                     continue
 
-        # 步骤 0：汇总本关需执行的 (动作模式, 任务对象, 目标卡槽)
-        # - swap: 直接匹配本关 trigger 的换植物任务（once / always / boss / normal）
-        # - restore: 普通关开局时，对已启用自动恢复的 boss 换植物任务自动铲回原普通关植物（若同格另设了显式 normal 规则则以 normal 为准）
+        # 步骤 0：汇总本关需执行的 (动作模式, 任务对象, 目标卡槽)，并按任务起效关数 min_level 过滤
+        # - swap: 直接匹配本关 trigger 且达到 min_level 的换植物任务（once / always / boss / normal）
+        # - restore: 普通关开局时，对已启用自动恢复且已达起效关数（或当前已处于 Boss 临时态）的 boss 任务自动铲回原植物
         work_items: List[Tuple[str, CellSwapTask, int]] = []
+        deferred_cell_tasks: List[CellSwapTask] = []
         explicit_normal_cells = {
             (t.row, t.col)
             for t in self.world_cfg.cell_swaps
-            if t.enabled and t.trigger == "normal"
+            if t.enabled and t.trigger == "normal" and self.current_level >= max(1, int(t.min_level))
         }
         for t in self.world_cfg.cell_swaps:
             if not t.enabled:
                 continue
+            level_ready = self.current_level >= max(1, int(t.min_level))
             if t.trigger in ("once", "always", cur_scope):
-                work_items.append(("swap", t, t.target_slot))
+                if level_ready:
+                    work_items.append(("swap", t, t.target_slot))
+                else:
+                    deferred_cell_tasks.append(t)
             elif (
                 (not self.is_boss_level)
                 and t.trigger == "boss"
                 and t.restore_on_other_level
+                and (level_ready or t.swapped_active)
                 and (t.row, t.col) not in explicit_normal_cells
             ):
                 key_str = f"{t.row},{t.col}"
@@ -923,11 +942,23 @@ class EndlessBot:
                             self._warned_missing_restore_slot_cells.add(cell_key)
                             logger.warning(
                                 "第 %d 关普通关提示：(%d行%d列) 设有 Boss 关换植物任务，但尚未记录普通关原卡槽无法自动还原；"
-                                "请在可视化界面【场上换植物】选中该条点击【设置恢复卡槽】指定普通关植物！",
+                                "请在可视化界面【场上换植物】选中该条点击【设置恢复/起效关】指定普通关植物！",
                                 self.current_level,
                                 t.row + 1,
                                 t.col + 1,
                             )
+
+        if deferred_cell_tasks:
+            sample = ", ".join(
+                f"({t.row + 1}行{t.col + 1}列)>=第{max(1, int(t.min_level))}关"
+                for t in deferred_cell_tasks[:4]
+            )
+            logger.info(
+                "第 %d 关场上换植物暂未达到起效关数，跳过 %d 条任务：%s",
+                self.current_level,
+                len(deferred_cell_tasks),
+                sample,
+            )
 
         if not work_items:
             return frame

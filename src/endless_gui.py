@@ -1052,10 +1052,13 @@ class EndlessControlCenterApp:
         ttk.Combobox(
             tb2,
             textvariable=self.var_quick_swap_trigger,
-            width=15,
+            width=14,
             state="readonly",
             values=list(CELL_SWAP_TRIGGER_LABELS.values()),
         ).pack(side="left", padx=2)
+        tk.Label(tb2, text=">=关:", bg="#222831", fg="#FFD54F", font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(2, 0))
+        self.var_quick_swap_min_level = tk.IntVar(value=1)
+        tk.Spinbox(tb2, from_=1, to=999, width=4, textvariable=self.var_quick_swap_min_level).pack(side="left", padx=2)
         self._mini_btn(tb2, "设为换植物", self._cmd_apply_cell_swap_selected, "#AD1457").pack(side="left", padx=2)
         self._mini_btn(tb2, "取消替换", self._cmd_remove_cell_swap_selected, "#455A64").pack(side="left", padx=2)
 
@@ -1621,9 +1624,9 @@ class EndlessControlCenterApp:
         """构建【场上换植物（铲旧种新 + Boss 关临时换/普关自动恢复）】管理面板。"""
         tk.Label(
             tab,
-            text="说明：在左侧 5×9 地图选格后，用画布下方【场上换植物】加入队列。\n"
+            text="说明：在左侧 5×9 地图选格后，用画布下方【场上换植物】加入队列（可填 >=关 设置从第几关起生效，1=全程）。\n"
             "选择【Boss关换·普关恢复】会自动记忆该格原普通关植物：Boss 关开局换上目标植物，打完回到普通关自动铲回原植物！\n"
-            "（也可点击下方【设置恢复卡槽】自定义切回普通关时要恢复的卡槽或关闭自动恢复）",
+            "（选中任务点下方【⚙ 恢复/起效关】可随时调整普通关恢复卡槽与起始生效关数）",
             bg="#222831",
             fg="#CFD8DC",
             font=("Microsoft YaHei UI", 8),
@@ -1633,24 +1636,26 @@ class EndlessControlCenterApp:
 
         btn_row = tk.Frame(tab, bg="#222831")
         btn_row.pack(fill="x", pady=(0, 6))
-        self._mini_btn(btn_row, "📍 标定铲子坐标", self._cmd_calib_shovel, "#1565C0").pack(side="left", padx=2)
-        self._mini_btn(btn_row, "🔄 设置恢复卡槽", self._cmd_edit_cell_swap_restore, "#00695C").pack(side="left", padx=2)
+        self._mini_btn(btn_row, "📍 标定铲子", self._cmd_calib_shovel, "#1565C0").pack(side="left", padx=2)
+        self._mini_btn(btn_row, "⚙ 恢复/起效关", self._cmd_edit_cell_swap_restore, "#00695C").pack(side="left", padx=2)
         self._mini_btn(btn_row, "启用/停用", self._cmd_toggle_cell_swap_item, "#455A64").pack(side="left", padx=2)
         self._mini_btn(btn_row, "删除选中", self._cmd_delete_cell_swap_item, "#C62828").pack(side="left", padx=2)
         self._mini_btn(btn_row, "清空全部", self._cmd_clear_all_cell_swaps, "#8E0000").pack(side="left", padx=2)
 
-        cols = ("cell", "action", "trigger", "restore", "status")
+        cols = ("cell", "action", "trigger", "min_lvl", "restore", "status")
         self.tree_cell_swaps = ttk.Treeview(tab, columns=cols, show="headings", height=14)
         self.tree_cell_swaps.heading("cell", text="位置")
         self.tree_cell_swaps.heading("action", text="替换动作")
         self.tree_cell_swaps.heading("trigger", text="触发时机")
+        self.tree_cell_swaps.heading("min_lvl", text="起效关")
         self.tree_cell_swaps.heading("restore", text="普通关恢复")
         self.tree_cell_swaps.heading("status", text="状态")
-        self.tree_cell_swaps.column("cell", width=68, anchor="center")
-        self.tree_cell_swaps.column("action", width=95, anchor="center")
-        self.tree_cell_swaps.column("trigger", width=112, anchor="center")
-        self.tree_cell_swaps.column("restore", width=102, anchor="center")
-        self.tree_cell_swaps.column("status", width=62, anchor="center")
+        self.tree_cell_swaps.column("cell", width=58, anchor="center")
+        self.tree_cell_swaps.column("action", width=84, anchor="center")
+        self.tree_cell_swaps.column("trigger", width=98, anchor="center")
+        self.tree_cell_swaps.column("min_lvl", width=56, anchor="center")
+        self.tree_cell_swaps.column("restore", width=84, anchor="center")
+        self.tree_cell_swaps.column("status", width=52, anchor="center")
         self.tree_cell_swaps.pack(fill="both", expand=True)
 
         self.lbl_shovel_status = tk.Label(tab, text="", bg="#222831", fg="#FFD54F", font=("Microsoft YaHei UI", 8), anchor="w")
@@ -1721,6 +1726,12 @@ class EndlessControlCenterApp:
             "换入植物(卡片库):",
             lambda p: ttk.Combobox(p, textvariable=self.var_rule_card_name, state="normal"),
         )
+        self.var_rule_min_level = tk.IntVar(value=1)
+        self._add_form_row(
+            grp_add,
+            "起效关数(>=第几关,1=全程):",
+            lambda p: tk.Spinbox(p, from_=1, to=999, width=8, textvariable=self.var_rule_min_level),
+        )
 
         pt_row = tk.Frame(grp_add, bg="#222831")
         pt_row.pack(fill="x", pady=3)
@@ -1732,23 +1743,26 @@ class EndlessControlCenterApp:
         self._mini_btn(grp_add, "+ 添加到换卡规则列表", self._cmd_add_card_swap_rule, "#2E7D32").pack(anchor="e", pady=(4, 0))
 
         # 规则列表
-        cols = ("scope", "slot", "card", "pt", "enabled")
+        cols = ("scope", "slot", "card", "min_lvl", "pt", "enabled")
         self.tree_card_swaps = ttk.Treeview(tab, columns=cols, show="headings", height=8)
         self.tree_card_swaps.heading("scope", text="关卡")
         self.tree_card_swaps.heading("slot", text="卡槽")
         self.tree_card_swaps.heading("card", text="换入植物")
+        self.tree_card_swaps.heading("min_lvl", text="起效关")
         self.tree_card_swaps.heading("pt", text="兜底坐标")
         self.tree_card_swaps.heading("enabled", text="状态")
-        self.tree_card_swaps.column("scope", width=74, anchor="center")
-        self.tree_card_swaps.column("slot", width=60, anchor="center")
-        self.tree_card_swaps.column("card", width=110, anchor="center")
-        self.tree_card_swaps.column("pt", width=85, anchor="center")
-        self.tree_card_swaps.column("enabled", width=55, anchor="center")
+        self.tree_card_swaps.column("scope", width=66, anchor="center")
+        self.tree_card_swaps.column("slot", width=50, anchor="center")
+        self.tree_card_swaps.column("card", width=92, anchor="center")
+        self.tree_card_swaps.column("min_lvl", width=56, anchor="center")
+        self.tree_card_swaps.column("pt", width=72, anchor="center")
+        self.tree_card_swaps.column("enabled", width=48, anchor="center")
         self.tree_card_swaps.pack(fill="both", expand=True, pady=(0, 4))
 
         act_row = tk.Frame(tab, bg="#222831")
         act_row.pack(fill="x")
-        self._mini_btn(act_row, "启用/停用选中规则", self._cmd_toggle_card_swap_rule, "#455A64").pack(side="left", padx=2)
+        self._mini_btn(act_row, "🔢 改起效关", self._cmd_edit_card_swap_min_level, "#00695C").pack(side="left", padx=2)
+        self._mini_btn(act_row, "启用/停用", self._cmd_toggle_card_swap_rule, "#455A64").pack(side="left", padx=2)
         self._mini_btn(act_row, "删除选中规则", self._cmd_delete_card_swap_rule, "#C62828").pack(side="left", padx=2)
 
     def _build_tab_device_feishu(self, tab: tk.Frame) -> None:
@@ -2582,12 +2596,13 @@ class EndlessControlCenterApp:
                         sw_txt = f"B→{b_dst}/普→{n_dst}"
                     else:
                         task = boss_t or norm_t or cell_tasks[0]
+                        lvl_tag = f"@{task.min_level}+" if int(task.min_level) > 1 else ""
                         if task.trigger == "boss" and task.restore_on_other_level:
                             b_dst = f"#{task.target_slot}" if task.target_slot > 0 else "空"
                             r_dst = f"#{task.restore_slot}" if task.restore_slot > 0 else ("空" if task.restore_slot == 0 else "?")
-                            sw_txt = f"B→{b_dst}/复{r_dst}"
+                            sw_txt = f"B→{b_dst}/复{r_dst}{lvl_tag}"
                         else:
-                            sw_txt = f"铲→#{task.target_slot}" if task.target_slot > 0 else "铲空"
+                            sw_txt = (f"铲→#{task.target_slot}" if task.target_slot > 0 else "铲空") + lvl_tag
                     self._draw_shadow_text((x1 + x2) * 0.5, (y1 + y2) * 0.5, sw_txt, "#FF80AB", size=8)
 
         # 同步更新喂豆格摘要标签与选中格说明
@@ -2786,6 +2801,10 @@ class EndlessControlCenterApp:
         raw_slot = self.var_quick_swap_slot.get()
         target_slot = 0 if "铲除" in raw_slot else int(raw_slot.split("#")[-1])
         trigger = CELL_SWAP_TRIGGER_REV.get(self.var_quick_swap_trigger.get(), "boss")
+        try:
+            min_level = max(1, int(self.var_quick_swap_min_level.get()))
+        except (tk.TclError, ValueError):
+            min_level = 1
 
         snap = self.world_cfg.snapshot
         ign_set = set(self._get_current_ignored_slots())
@@ -2815,6 +2834,7 @@ class EndlessControlCenterApp:
                 restore_slot=restore_slot,
                 restore_boss_feed=restore_boss_feed,
                 swapped_active=(prev_task.swapped_active if prev_task is not None else False),
+                min_level=min_level,
             )
         self.world_cfg.cell_swaps = sorted(existing.values(), key=lambda t: (t.col, t.row, t.trigger))
         self._refresh_cell_swaps_tree()
@@ -2855,16 +2875,17 @@ class EndlessControlCenterApp:
                         rst = "自动记忆原槽"
             else:
                 rst = "不自动恢复"
+            min_lvl_cn = f">={task.min_level}关" if int(task.min_level) > 1 else "全程"
             st = "启用" if task.enabled else "已停用"
             self.tree_cell_swaps.insert(
                 "",
                 "end",
                 iid=str(idx),
-                values=(f"{task.row + 1}行{task.col + 1}列", act, trig, rst, st),
+                values=(f"{task.row + 1}行{task.col + 1}列", act, trig, min_lvl_cn, rst, st),
             )
 
     def _cmd_edit_cell_swap_restore(self) -> None:
-        """为选中的场上换植物任务设置切回普通关时的恢复策略（指定原卡槽 / 恢复为空地 / 关闭自动恢复）。"""
+        """为选中的场上换植物任务设置普通关恢复策略与起始生效关数（>=第N关起开始替换）。"""
         if self.world_cfg is None:
             return
         sel = self.tree_cell_swaps.selection()
@@ -2889,7 +2910,7 @@ class EndlessControlCenterApp:
             init_opt = options[0]
 
         dlg = tk.Toplevel(self.root)
-        dlg.title("设置普通关自动恢复植物")
+        dlg.title("设置普通关恢复与起效关数")
         dlg.configure(bg="#222831")
         dlg.resizable(False, False)
         dlg.transient(self.root)
@@ -2898,7 +2919,7 @@ class EndlessControlCenterApp:
         cells_label = "、".join(f"{self.world_cfg.cell_swaps[i].row + 1}行{self.world_cfg.cell_swaps[i].col + 1}列" for i in idxs[:5])
         tk.Label(
             dlg,
-            text=f"目标格子：{cells_label}\n选择打完 Boss 回到普通关时的自动恢复动作：",
+            text=f"目标格子：{cells_label}\n1. 打完 Boss 回到普通关时的自动恢复动作：",
             bg="#222831",
             fg="#ECEFF1",
             font=("Microsoft YaHei UI", 9, "bold"),
@@ -2908,6 +2929,18 @@ class EndlessControlCenterApp:
         var_choice = tk.StringVar(value=init_opt)
         cmb = ttk.Combobox(dlg, textvariable=var_choice, values=options, width=32, state="readonly")
         cmb.pack(padx=14, pady=6)
+
+        lvl_row = tk.Frame(dlg, bg="#222831")
+        lvl_row.pack(fill="x", padx=14, pady=(4, 6))
+        tk.Label(
+            lvl_row,
+            text="2. 起效关数 (>=第几关开始替换，1=全程):",
+            bg="#222831",
+            fg="#FFD54F",
+            font=("Microsoft YaHei UI", 9, "bold"),
+        ).pack(side="left")
+        var_min_lvl = tk.IntVar(value=max(1, int(first.min_level)))
+        tk.Spinbox(lvl_row, from_=1, to=999, width=6, textvariable=var_min_lvl).pack(side="left", padx=(8, 0))
 
         var_mark_pending = tk.BooleanVar(value=bool(first.swapped_active))
         tk.Checkbutton(
@@ -2923,8 +2956,13 @@ class EndlessControlCenterApp:
 
         def _confirm() -> None:
             val = var_choice.get()
+            try:
+                new_min_lvl = max(1, int(var_min_lvl.get()))
+            except (tk.TclError, ValueError):
+                new_min_lvl = 1
             for i in idxs:
                 t = self.world_cfg.cell_swaps[i]
+                t.min_level = new_min_lvl
                 if "关闭自动恢复" in val:
                     t.restore_on_other_level = False
                     t.swapped_active = False
@@ -3124,12 +3162,17 @@ class EndlessControlCenterApp:
         if not card_name and self._picked_card_point is None:
             messagebox.showwarning("信息不完整", "请选择一个共享植物卡名称，或先拾取选卡界面的固定坐标！", parent=self.root)
             return
+        try:
+            min_level = max(1, int(self.var_rule_min_level.get()))
+        except (tk.TclError, ValueError):
+            min_level = 1
         rule = CardSwapRule(
             scope=scope,
             slot_index=slot_index,
             card_name=card_name,
             card_point=self._picked_card_point,
             enabled=True,
+            min_level=min_level,
         )
         self.world_cfg.card_swap_rules.append(rule)
         self._cmd_clear_card_point()
@@ -3145,9 +3188,42 @@ class EndlessControlCenterApp:
         for idx, r in enumerate(self.world_cfg.card_swap_rules):
             scope_cn = CARD_SWAP_SCOPE_LABELS.get(r.scope, r.scope)
             slot_cn = f"#{r.slot_index}" if r.slot_index > 0 else "补空"
+            min_lvl_cn = f">={r.min_level}关" if int(r.min_level) > 1 else "全程"
             pt_cn = f"{r.card_point.x},{r.card_point.y}" if r.card_point is not None else "-"
             st_cn = "启用" if r.enabled else "停用"
-            self.tree_card_swaps.insert("", "end", iid=str(idx), values=(scope_cn, slot_cn, r.card_name or "-", pt_cn, st_cn))
+            self.tree_card_swaps.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(scope_cn, slot_cn, r.card_name or "-", min_lvl_cn, pt_cn, st_cn),
+            )
+
+    def _cmd_edit_card_swap_min_level(self) -> None:
+        """修改所选选卡换卡规则的起始生效关数（>=第几关起开始换卡，1=全程）。"""
+        if self.world_cfg is None:
+            return
+        sel = self.tree_card_swaps.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在列表中选中一条或多条选卡换卡规则。", parent=self.root)
+            return
+        idxs = [int(iid) for iid in sel if 0 <= int(iid) < len(self.world_cfg.card_swap_rules)]
+        if not idxs:
+            return
+        init_val = max(1, int(self.world_cfg.card_swap_rules[idxs[0]].min_level))
+        val = simpledialog.askinteger(
+            "修改换卡起效关数",
+            "请输入从第几关起开始执行选中换卡规则（填 1 表示全程生效，填 80 表示 >=第80关起生效）：",
+            initialvalue=init_val,
+            minvalue=1,
+            maxvalue=999,
+            parent=self.root,
+        )
+        if val is None:
+            return
+        for i in idxs:
+            self.world_cfg.card_swap_rules[i].min_level = max(1, int(val))
+        self._refresh_card_swaps_tree()
+        self._schedule_auto_apply()
 
     def _cmd_toggle_card_swap_rule(self) -> None:
         """切换所选选卡换卡规则的启用状态。"""

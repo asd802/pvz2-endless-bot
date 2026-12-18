@@ -364,6 +364,8 @@ class CellSwapTask:
     restore_boss_feed: bool = False
     # 当前是否已处于 Boss 关临时替换状态（用于下一普通关精准触发还原与重开回滚）
     swapped_active: bool = False
+    # 起始生效关数（1 表示从第 1 关起不限制；填 N 表示到达第 N 关及之后 current_level >= N 才开始替换）
+    min_level: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为 JSON 字典。"""
@@ -377,11 +379,12 @@ class CellSwapTask:
             "restore_slot": int(self.restore_slot),
             "restore_boss_feed": bool(self.restore_boss_feed),
             "swapped_active": bool(self.swapped_active),
+            "min_level": max(1, int(self.min_level)),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CellSwapTask":
-        """从字典反序列化场上换植物任务（兼容旧版不含恢复字段的配置，旧版 boss 任务默认启用普关自动恢复）。"""
+        """从字典反序列化场上换植物任务（兼容旧版不含恢复字段与起效关数的配置，旧版 boss 任务默认启用普关自动恢复）。"""
         trigger = str(data.get("trigger", "once")).strip().lower()
         if trigger not in ("once", "boss", "normal", "always"):
             trigger = "once"
@@ -391,6 +394,10 @@ class CellSwapTask:
             restore_slot = int(raw_restore_slot)
         except (TypeError, ValueError):
             restore_slot = -1
+        try:
+            min_level = max(1, int(data.get("min_level", 1) or 1))
+        except (TypeError, ValueError):
+            min_level = 1
         return cls(
             row=max(0, min(4, int(data.get("row", 0)))),
             col=max(0, min(8, int(data.get("col", 0)))),
@@ -401,6 +408,7 @@ class CellSwapTask:
             restore_slot=restore_slot,
             restore_boss_feed=bool(data.get("restore_boss_feed", False)),
             swapped_active=bool(data.get("swapped_active", False)),
+            min_level=min_level,
         )
 
 
@@ -418,6 +426,8 @@ class CardSwapRule:
     card_point: Optional[Point] = None
     # 是否启用本条换卡规则
     enabled: bool = True
+    # 起始生效关数（1 表示从第 1 关起不限制；填 N 表示到达第 N 关及之后 current_level >= N 才开始换卡）
+    min_level: int = 1
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为 JSON 字典。"""
@@ -427,21 +437,27 @@ class CardSwapRule:
             "card_name": str(self.card_name),
             "card_point": self.card_point.to_dict() if self.card_point is not None else None,
             "enabled": bool(self.enabled),
+            "min_level": max(1, int(self.min_level)),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CardSwapRule":
-        """从字典反序列化选卡换卡规则。"""
+        """从字典反序列化选卡换卡规则（兼容旧版不含 min_level 的配置）。"""
         scope = str(data.get("scope", "boss")).strip().lower()
         if scope not in ("boss", "normal", "always"):
             scope = "boss"
         raw_pt = data.get("card_point")
+        try:
+            min_level = max(1, int(data.get("min_level", 1) or 1))
+        except (TypeError, ValueError):
+            min_level = 1
         return cls(
             scope=scope,
             slot_index=max(0, int(data.get("slot_index", 1))),
             card_name=str(data.get("card_name", "")).strip(),
             card_point=Point.from_dict(raw_pt) if isinstance(raw_pt, dict) else None,
             enabled=bool(data.get("enabled", True)),
+            min_level=min_level,
         )
 
 
