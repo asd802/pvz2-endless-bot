@@ -21,6 +21,7 @@ import numpy as np
 
 from src.adb_client import AdbClient, AdbError
 from src.config import (
+    CellSwapTask,
     DeviceProfile,
     EndlessWorldConfig,
     Rect,
@@ -157,6 +158,10 @@ class EndlessBot:
         self._replanted_for_level: int = -1
         # 本关是否已完成过一次场上换植物（铲旧种新），避免同一关重复执行
         self._cell_swaps_done_for_level: int = -1
+        # 记录本关 Boss 开局已执行临时换植物的格子列表（若本关 Boss 战失败重开，游戏会回退草坪，需同步回滚状态以便重试再次换上）
+        self._boss_swapped_cells_this_level: List[Tuple[int, int]] = []
+        # 记录已提示过“缺少恢复卡槽”的格子集合，防止刷屏
+        self._warned_missing_restore_slot_cells: set = set()
         # 结算页防重入截止时间戳，避免界面淡出慢导致关数重复 +1
         self._stage_clear_dedup_until: float = 0.0
         # 当前关卡连续未通过次数（过关或人工接管恢复后清零）
@@ -279,6 +284,7 @@ class EndlessBot:
         self._speed_up_confirmed_at = 0.0
         self._speed_up_attempts = 0
         self._right_flag_attempts = 0
+        self._boss_swapped_cells_this_level.clear()
 
     def _is_stopped(self) -> bool:
         """判断外部控制端是否已请求停止挂机。"""
@@ -405,6 +411,7 @@ class EndlessBot:
             self._warned_no_shovel = False
             self._warned_no_speed_on_tpl = False
             self._warned_no_right_flag = False
+            self._warned_missing_restore_slot_cells.clear()
             self._logged_pf_status_this_level = False
             self._normal_lily_refilling = False
             self._next_feed_try_at = 0.0
@@ -853,7 +860,7 @@ class EndlessBot:
         return latest
 
     def _run_cell_swaps(self, frame: np.ndarray) -> np.ndarray:
-        """在关卡开局执行「场上自动换植物」任务（先铲掉旧植物，再改种目标卡槽植物并同步更新视觉基准）。"""
+        """在关卡开局执行「场上自动换植物」任务，并在 Boss 关换植物后切回普通关时自动还原原植物。"""
         if self.world_cfg is None or not self.world_cfg.cell_swaps:
             return frame
         if self._cell_swaps_done_for_level == self.current_level:
@@ -861,31 +868,76 @@ class EndlessBot:
 
         self._cell_swaps_done_for_level = self.current_level
         cur_scope = "boss" if self.is_boss_level else "normal"
-        tasks = [
-            t
+        ignored_slots = set()
+        raw_ign = self.lineup_cfg.get("ignore_replant_slots", [])
+        if isinstance(raw_ign, list):
+            for s in raw_ign:
+                try:
+                    ignored_slots.add(int(s))
+                except (TypeError, ValueError):
+                    continue
+
+        # 步骤 0：汇总本关需执行的 (动作模式, 任务对象, 目标卡槽)
+        # - swap: 直接匹配本关 trigger 的换植物任务（once / always / boss / normal）
+        # - restore: 普通关开局时，对已启用自动恢复的 boss 换植物任务自动铲回原普通关植物（若同格另设了显式 normal 规则则以 normal 为准）
+        work_items: List[Tuple[str, CellSwapTask, int]] = []
+        explicit_normal_cells = {
+            (t.row, t.col)
             for t in self.world_cfg.cell_swaps
-            if t.enabled and t.trigger in ("once", "always", cur_scope)
-        ]
-        if not tasks:
-            return frame
-
-        # 步骤 1：校验铲子按钮模板或固定坐标是否可用，防止盲点破坏阵型
-        has_shovel = self.matcher.has_template("btn_shovel") or ("shovel" in self.profile.buttons)
-        if not has_shovel:
-            if not self._warned_no_shovel:
-                self._warned_no_shovel = True
-                logger.warning(
-                    "存在 %d 条场上换植物任务，但尚未标定【铲子】按钮坐标或截取 btn_shovel 模板，已跳过换植物！",
-                    len(tasks),
+            if t.enabled and t.trigger == "normal"
+        }
+        for t in self.world_cfg.cell_swaps:
+            if not t.enabled:
+                continue
+            if t.trigger in ("once", "always", cur_scope):
+                work_items.append(("swap", t, t.target_slot))
+            elif (
+                (not self.is_boss_level)
+                and t.trigger == "boss"
+                and t.restore_on_other_level
+                and (t.row, t.col) not in explicit_normal_cells
+            ):
+                key_str = f"{t.row},{t.col}"
+                existing_spec = (
+                    self.lineup_manager.snapshot.cells.get(key_str)
+                    if self.lineup_manager.snapshot is not None
+                    else None
                 )
+                cur_eff = (
+                    [s for s in existing_spec.slot_indices if s not in ignored_slots]
+                    if existing_spec is not None
+                    else []
+                )
+                if t.restore_slot > 0:
+                    if t.swapped_active or cur_eff != [t.restore_slot]:
+                        work_items.append(("restore", t, t.restore_slot))
+                elif t.restore_slot == 0:
+                    if t.swapped_active or existing_spec is not None:
+                        work_items.append(("restore", t, 0))
+                else:
+                    # 兼容旧版配置：若旧 Boss 关已覆写过该格导致未记录原卡槽，提醒用户在界面一键设置恢复卡槽
+                    if t.swapped_active or (t.target_slot > 0 and cur_eff == [t.target_slot]):
+                        cell_key = (t.row, t.col)
+                        if cell_key not in self._warned_missing_restore_slot_cells:
+                            self._warned_missing_restore_slot_cells.add(cell_key)
+                            logger.warning(
+                                "第 %d 关普通关提示：(%d行%d列) 设有 Boss 关换植物任务，但尚未记录普通关原卡槽无法自动还原；"
+                                "请在可视化界面【场上换植物】选中该条点击【设置恢复卡槽】指定普通关植物！",
+                                self.current_level,
+                                t.row + 1,
+                                t.col + 1,
+                            )
+
+        if not work_items:
             return frame
 
+        has_shovel = self.matcher.has_template("btn_shovel") or ("shovel" in self.profile.buttons)
         latest = frame
         min_sat = float(self.lineup_cfg.get("slot_ready_min_saturation", 45.0))
         min_val = float(self.lineup_cfg.get("slot_ready_min_brightness", 65.0))
         changed_any = False
 
-        for task in tasks:
+        for mode, task, desired_slot in work_items:
             if self._is_stopped():
                 break
 
@@ -895,27 +947,66 @@ class EndlessBot:
                 if self.lineup_manager.snapshot is not None
                 else None
             )
-            # 非一次性周期换种任务：若该格当前绑定已经是目标卡槽，跳过避免反复铲自己
-            if (
-                task.trigger != "once"
-                and task.target_slot > 0
-                and existing_spec is not None
-                and existing_spec.slot_indices == [task.target_slot]
-            ):
-                logger.info(
-                    "场上换植物跳过：(%d行%d列) 当前已绑定目标卡槽 #%d",
-                    task.row + 1,
-                    task.col + 1,
-                    task.target_slot,
-                )
-                continue
+            cur_eff = (
+                [s for s in existing_spec.slot_indices if s not in ignored_slots]
+                if existing_spec is not None
+                else []
+            )
 
-            # 若需改种新植物，先等待目标卡槽就绪（最多等 15 秒）
-            if task.target_slot > 0:
-                if task.target_slot > self.profile.seed_slot_count:
-                    logger.warning("换植物目标卡槽 #%d 越界，跳过", task.target_slot)
+            # 步骤 1：跳过已处于目标状态的周期任务，并在 Boss 关换植物前自动记忆原普通关植物卡槽与 [豆] 标记
+            if mode == "swap":
+                if (
+                    task.trigger != "once"
+                    and desired_slot > 0
+                    and cur_eff == [desired_slot]
+                    and (task.trigger != "boss" or task.swapped_active)
+                ):
+                    logger.info(
+                        "场上换植物跳过：(%d行%d列) 当前已绑定目标卡槽 #%d",
+                        task.row + 1,
+                        task.col + 1,
+                        desired_slot,
+                    )
                     continue
-                slot_rect = self.profile.get_seed_slot_rect(task.target_slot)
+                if (
+                    task.trigger != "once"
+                    and desired_slot == 0
+                    and existing_spec is None
+                    and (task.trigger != "boss" or task.swapped_active)
+                ):
+                    logger.info("场上换植物跳过：(%d行%d列) 当前已为空地", task.row + 1, task.col + 1)
+                    continue
+
+                if task.trigger == "boss" and task.restore_on_other_level:
+                    if task.restore_slot < 0:
+                        if cur_eff and cur_eff[-1] != desired_slot:
+                            task.restore_slot = int(cur_eff[-1])
+                            changed_any = True
+                            logger.info(
+                                "Boss 关换植物前自动记忆原普通关植物：(%d行%d列) 原卡槽=#%d（打完 Boss 回到普通关将自动恢复）",
+                                task.row + 1,
+                                task.col + 1,
+                                task.restore_slot,
+                            )
+                        elif existing_spec is None:
+                            task.restore_slot = 0
+                            changed_any = True
+                            logger.info(
+                                "Boss 关换植物前自动记忆：(%d行%d列) 原为空地（打完 Boss 回到普通关将自动铲除还原）",
+                                task.row + 1,
+                                task.col + 1,
+                            )
+                    if existing_spec is not None and existing_spec.boss_feed_target:
+                        task.restore_boss_feed = True
+                        changed_any = True
+
+            # 步骤 2：若需改种/恢复新植物，先等待目标卡槽就绪（最多等 15 秒，未就绪绝不提前铲旧植物）
+            action_tag = "普通关自动恢复原植物" if mode == "restore" else "场上换植物"
+            if desired_slot > 0:
+                if desired_slot > self.profile.seed_slot_count:
+                    logger.warning("%s目标卡槽 #%d 越界，跳过", action_tag, desired_slot)
+                    continue
+                slot_rect = self.profile.get_seed_slot_rect(desired_slot)
                 ready = is_seed_slot_ready(latest, slot_rect, min_sat, min_val)
                 wait_deadline = time.time() + 15.0
                 while not ready and time.time() < wait_deadline and not self._is_stopped():
@@ -924,44 +1015,98 @@ class EndlessBot:
                     ready = is_seed_slot_ready(latest, slot_rect, min_sat, min_val)
                 if not ready:
                     logger.warning(
-                        "场上换植物 (%d行%d列 -> 卡槽#%d) 卡槽冷却/阳光不足，本关跳过",
+                        "%s (%d行%d列 -> 卡槽#%d) 卡槽冷却/阳光不足，本关跳过",
+                        action_tag,
                         task.row + 1,
                         task.col + 1,
-                        task.target_slot,
+                        desired_slot,
                     )
                     continue
 
-            # 步骤 2：点击铲子 -> 点击目标格子铲除旧植物
-            if not self._tap_template_or_fallback(latest, ["btn_shovel"], "shovel"):
-                logger.warning("未能点击铲子按钮，中止本次换植物")
-                break
-            time.sleep(0.25)
-            cx, cy = self.profile.get_cell_rect(task.row, task.col).center
-            self.adb.tap(cx, cy, delay=False)
-            time.sleep(0.45)
+            # 步骤 3：判断是否需要先点铲子（目标为空地时必铲；目标为种新植物但当前格原本为空地时直接种，避免空地空点铲子）
+            need_shovel = True
+            if desired_slot > 0:
+                if mode == "restore" and task.target_slot == 0 and existing_spec is None:
+                    need_shovel = False
+                elif mode == "swap" and existing_spec is None and task.restore_slot == 0:
+                    need_shovel = False
 
-            # 步骤 3：若 target_slot > 0，选中新卡槽并种到该格
-            if task.target_slot > 0:
-                sx, sy = self.profile.get_seed_slot_rect(task.target_slot).center
+            cx, cy = self.profile.get_cell_rect(task.row, task.col).center
+            if need_shovel:
+                if not has_shovel:
+                    if not self._warned_no_shovel:
+                        self._warned_no_shovel = True
+                        logger.warning(
+                            "存在 %d 条%s任务需要铲除旧植物，但尚未标定【铲子】按钮坐标或截取 btn_shovel 模板，已跳过！",
+                            len(work_items),
+                            action_tag,
+                        )
+                    break
+                if not self._tap_template_or_fallback(latest, ["btn_shovel"], "shovel"):
+                    logger.warning("未能点击铲子按钮，中止本次%s", action_tag)
+                    break
+                time.sleep(0.25)
+                self.adb.tap(cx, cy, delay=False)
+                time.sleep(0.45)
+
+            # 步骤 4：若 desired_slot > 0，选中目标卡槽并种到该格
+            if desired_slot > 0:
+                sx, sy = self.profile.get_seed_slot_rect(desired_slot).center
                 self.adb.tap(sx, sy, delay=False)
                 time.sleep(0.22)
                 self.adb.tap(cx, cy, delay=False)
                 time.sleep(0.65)
                 logger.info(
-                    "第 %d 关场上换植物完成：(%d行%d列) 已铲旧并改种卡槽 #%d",
+                    "第 %d 关%s完成：(%d行%d列) %s改种卡槽 #%d",
                     self.current_level,
+                    action_tag,
                     task.row + 1,
                     task.col + 1,
-                    task.target_slot,
+                    "已铲旧并" if need_shovel else "在空地直接",
+                    desired_slot,
                 )
             else:
-                logger.info("第 %d 关场上换植物完成：(%d行%d列) 已铲除腾空", self.current_level, task.row + 1, task.col + 1)
+                logger.info(
+                    "第 %d 关%s完成：(%d行%d列) 已铲除腾空",
+                    self.current_level,
+                    action_tag,
+                    task.row + 1,
+                    task.col + 1,
+                )
 
-            # 步骤 4：截屏更新该格视觉基准与阵型绑定，一次性任务执行后自动停用防重复铲
+            # 步骤 5：截屏刷新该格视觉基准与阵型绑定，更新 Boss 临时替换状态标记
             latest = self.adb.screencap()
-            self.lineup_manager.update_single_cell_after_swap(latest, task.row, task.col, task.target_slot)
-            if task.trigger == "once":
-                task.enabled = False
+            if mode == "swap":
+                is_temp_boss_empty = (task.trigger == "boss" and task.restore_on_other_level and desired_slot == 0)
+                self.lineup_manager.update_single_cell_after_swap(
+                    latest,
+                    task.row,
+                    task.col,
+                    desired_slot,
+                    record_empty_sample=not is_temp_boss_empty,
+                )
+                if task.trigger == "boss":
+                    task.swapped_active = True
+                    if (task.row, task.col) not in self._boss_swapped_cells_this_level:
+                        self._boss_swapped_cells_this_level.append((task.row, task.col))
+                else:
+                    # 若同一格存在显式 normal/once 规则完成了改种，同步清除该格 Boss 规则的临时状态标记，避免残留 [当前Boss状态]
+                    for peer in self.world_cfg.cell_swaps:
+                        if peer is not task and peer.row == task.row and peer.col == task.col and peer.trigger == "boss":
+                            peer.swapped_active = False
+                    if task.trigger == "once":
+                        task.enabled = False
+            else:
+                self.lineup_manager.update_single_cell_after_swap(
+                    latest,
+                    task.row,
+                    task.col,
+                    desired_slot,
+                    boss_feed_override=(True if task.restore_boss_feed else None),
+                    record_empty_sample=True,
+                )
+                task.swapped_active = False
+                self._warned_missing_restore_slot_cells.discard((task.row, task.col))
             changed_any = True
 
         if changed_any:
@@ -2686,6 +2831,21 @@ class EndlessBot:
             max_retries,
             reason,
         )
+
+        # 若本关 Boss 战刚执行过临时换植物且即将重开本关，同步回滚 swapped_active 与绑定，保证重试本关时重新执行换植物
+        if self._boss_swapped_cells_this_level and self.world_cfg is not None:
+            rolled_back = False
+            for r_b, c_b in list(self._boss_swapped_cells_this_level):
+                for t in self.world_cfg.cell_swaps:
+                    if t.trigger == "boss" and t.row == r_b and t.col == c_b:
+                        t.swapped_active = False
+                        rolled_back = True
+                        if self.lineup_manager.snapshot is not None and t.restore_slot > 0:
+                            spec_b = self.lineup_manager.snapshot.cells.get(f"{r_b},{c_b}")
+                            if spec_b is not None:
+                                spec_b.slot_indices = [int(t.restore_slot)]
+            if rolled_back:
+                self._notify_world_cfg_changed()
 
         # 重置本关单局状态缓存，但保留 current_level 与 _level_fail_streak
         self._reset_battle_runtime_state()

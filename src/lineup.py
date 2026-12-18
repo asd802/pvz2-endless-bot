@@ -280,8 +280,10 @@ class LineupManager:
         row: int,
         col: int,
         target_slot: int,
+        boss_feed_override: Optional[bool] = None,
+        record_empty_sample: bool = True,
     ) -> None:
-        """场上执行“铲旧种新”换植物成功后，立即同步更新该格子的卡槽绑定与视觉基准图块。"""
+        """场上执行“铲旧种新”换植物或切回还原成功后，立即同步更新该格子的卡槽绑定与视觉基准图块。"""
         if self.snapshot is None or frame is None or frame.size == 0:
             return
         key_str = f"{row},{col}"
@@ -291,7 +293,11 @@ class LineupManager:
             fname = f"cell_{row}_{col}.png"
             imwrite_unicode(self.patches_dir / fname, patch)
             existing = self.snapshot.cells.get(key_str)
-            boss_flag = existing.boss_feed_target if existing is not None else False
+            boss_flag = (
+                bool(boss_feed_override)
+                if boss_feed_override is not None
+                else (existing.boss_feed_target if existing is not None else False)
+            )
             self.snapshot.cells[key_str] = CellLineupSpec(
                 row=row,
                 col=col,
@@ -305,17 +311,20 @@ class LineupManager:
             self.snapshot.empty_cells = [p for p in self.snapshot.empty_cells if not (p[0] == row and p[1] == col)]
             logger.info("已更新换植物格子 (%d行%d列) 绑定为卡槽 #%d 并刷新基准小图", row + 1, col + 1, target_slot)
         else:
-            # 仅铲除不种：移除监控并记为空草坪样本
+            # 仅铲除不种：移除监控；临时铲空（如 Boss 关临时腾空待普关还原）不写入空草坪基准防止污染空地样本
             self.snapshot.cells.pop(key_str, None)
             self._cell_patches.pop(key_str, None)
-            if not any(p[0] == row and p[1] == col for p in self.snapshot.empty_cells):
-                self.snapshot.empty_cells.append([row, col])
-            fname = f"empty_{row}_{col}.png"
-            imwrite_unicode(self.patches_dir / fname, patch)
-            if fname not in self.snapshot.empty_patch_files:
-                self.snapshot.empty_patch_files.append(fname)
-            self._empty_patches.append(patch)
-            logger.info("已将铲空格子 (%d行%d列) 从监控移除并加入空草坪样本", row + 1, col + 1)
+            if record_empty_sample:
+                if not any(p[0] == row and p[1] == col for p in self.snapshot.empty_cells):
+                    self.snapshot.empty_cells.append([row, col])
+                fname = f"empty_{row}_{col}.png"
+                imwrite_unicode(self.patches_dir / fname, patch)
+                if fname not in self.snapshot.empty_patch_files:
+                    self.snapshot.empty_patch_files.append(fname)
+                self._empty_patches.append(patch)
+                logger.info("已将铲空格子 (%d行%d列) 从监控移除并加入空草坪样本", row + 1, col + 1)
+            else:
+                logger.info("已将临时铲空格子 (%d行%d列) 暂停本关监控（待普通关自动恢复原植物）", row + 1, col + 1)
 
     def load_snapshot(self, snapshot: LineupSnapshot) -> None:
         """绑定阵型快照并将所有基准小图一次性加载到内存。"""

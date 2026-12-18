@@ -344,7 +344,7 @@ class LineupSnapshot:
 
 @dataclass
 class CellSwapTask:
-    """场上自动替换植物任务（开局先铲掉指定格子旧植物，再改种新卡槽植物或保持空地）。"""
+    """场上自动替换植物任务（开局先铲掉指定格子旧植物，再改种新卡槽植物或保持空地；Boss 关任务默认支持普通关自动恢复原植物）。"""
 
     # 目标格子行号（0~4）
     row: int
@@ -352,10 +352,18 @@ class CellSwapTask:
     col: int
     # 铲除后改种的卡槽编号（1~N）；0 表示只铲除不补种（空出该格）
     target_slot: int = 0
-    # 触发时机: once(下关执行一次后自动更新阵型并移除) | boss(Boss关开局执行) | normal(普通关开局执行) | always(每关开局执行)
+    # 触发时机: once(下关执行一次后自动更新阵型并移除) | boss(Boss关开局换，默认普关自动恢复) | normal(普通关开局执行) | always(每关开局执行)
     trigger: str = "once"
     # 是否启用该替换任务
     enabled: bool = True
+    # Boss 关临时换植物后，切回普通关时是否自动铲回原植物（trigger=="boss" 时默认开启）
+    restore_on_other_level: bool = False
+    # 切回普通关时要恢复的原卡槽编号：>0 表示恢复种回该卡槽，0 表示恢复为空地，-1 表示尚未记录（执行 Boss 换前自动捕获）
+    restore_slot: int = -1
+    # 恢复原植物时是否同时还原该格的 Boss 喂豆标记 [豆]
+    restore_boss_feed: bool = False
+    # 当前是否已处于 Boss 关临时替换状态（用于下一普通关精准触发还原与重开回滚）
+    swapped_active: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为 JSON 字典。"""
@@ -365,20 +373,34 @@ class CellSwapTask:
             "target_slot": int(self.target_slot),
             "trigger": str(self.trigger),
             "enabled": bool(self.enabled),
+            "restore_on_other_level": bool(self.restore_on_other_level),
+            "restore_slot": int(self.restore_slot),
+            "restore_boss_feed": bool(self.restore_boss_feed),
+            "swapped_active": bool(self.swapped_active),
         }
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "CellSwapTask":
-        """从字典反序列化场上换植物任务。"""
+        """从字典反序列化场上换植物任务（兼容旧版不含恢复字段的配置，旧版 boss 任务默认启用普关自动恢复）。"""
         trigger = str(data.get("trigger", "once")).strip().lower()
         if trigger not in ("once", "boss", "normal", "always"):
             trigger = "once"
+        default_restore = trigger == "boss"
+        raw_restore_slot = data.get("restore_slot", -1)
+        try:
+            restore_slot = int(raw_restore_slot)
+        except (TypeError, ValueError):
+            restore_slot = -1
         return cls(
             row=max(0, min(4, int(data.get("row", 0)))),
             col=max(0, min(8, int(data.get("col", 0)))),
             target_slot=max(0, int(data.get("target_slot", 0))),
             trigger=trigger,
             enabled=bool(data.get("enabled", True)),
+            restore_on_other_level=bool(data.get("restore_on_other_level", default_restore)),
+            restore_slot=restore_slot,
+            restore_boss_feed=bool(data.get("restore_boss_feed", False)),
+            swapped_active=bool(data.get("swapped_active", False)),
         )
 
 

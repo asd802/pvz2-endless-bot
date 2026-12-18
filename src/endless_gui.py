@@ -85,7 +85,7 @@ logger = logging.getLogger(__name__)
 # 换植物触发时机英文编码与中文展示映射
 CELL_SWAP_TRIGGER_LABELS: Dict[str, str] = {
     "once": "下关执行一次",
-    "boss": "Boss关开局",
+    "boss": "Boss关换·普关恢复",
     "normal": "普通关开局",
     "always": "每关开局",
 }
@@ -1048,11 +1048,11 @@ class EndlessControlCenterApp:
         )
         self.cmb_quick_swap_slot.pack(side="left", padx=3)
 
-        self.var_quick_swap_trigger = tk.StringVar(value=CELL_SWAP_TRIGGER_LABELS["once"])
+        self.var_quick_swap_trigger = tk.StringVar(value=CELL_SWAP_TRIGGER_LABELS["boss"])
         ttk.Combobox(
             tb2,
             textvariable=self.var_quick_swap_trigger,
-            width=11,
+            width=15,
             state="readonly",
             values=list(CELL_SWAP_TRIGGER_LABELS.values()),
         ).pack(side="left", padx=2)
@@ -1618,35 +1618,39 @@ class EndlessControlCenterApp:
         )
 
     def _build_tab_cell_swaps(self, tab: tk.Frame) -> None:
-        """构建【场上换植物（铲旧种新）】管理面板。"""
+        """构建【场上换植物（铲旧种新 + Boss 关临时换/普关自动恢复）】管理面板。"""
         tk.Label(
             tab,
-            text="说明：在左侧 5×9 地图选中一个或多个格子，使用画布下方【场上换植物】工具即可批量加入下方队列。\n"
-            "进入关卡开局时脚本会自动点铲子铲除旧植物并改种目标卡槽植物，同时自动更新视觉基准图。",
+            text="说明：在左侧 5×9 地图选格后，用画布下方【场上换植物】加入队列。\n"
+            "选择【Boss关换·普关恢复】会自动记忆该格原普通关植物：Boss 关开局换上目标植物，打完回到普通关自动铲回原植物！\n"
+            "（也可点击下方【设置恢复卡槽】自定义切回普通关时要恢复的卡槽或关闭自动恢复）",
             bg="#222831",
             fg="#CFD8DC",
             font=("Microsoft YaHei UI", 8),
             justify="left",
-            wraplength=430,
+            wraplength=440,
         ).pack(anchor="w", pady=(0, 6))
 
         btn_row = tk.Frame(tab, bg="#222831")
         btn_row.pack(fill="x", pady=(0, 6))
-        self._mini_btn(btn_row, "📍 标定铲子按钮坐标", self._cmd_calib_shovel, "#1565C0").pack(side="left", padx=2)
-        self._mini_btn(btn_row, "启用/停用选中", self._cmd_toggle_cell_swap_item, "#455A64").pack(side="left", padx=2)
+        self._mini_btn(btn_row, "📍 标定铲子坐标", self._cmd_calib_shovel, "#1565C0").pack(side="left", padx=2)
+        self._mini_btn(btn_row, "🔄 设置恢复卡槽", self._cmd_edit_cell_swap_restore, "#00695C").pack(side="left", padx=2)
+        self._mini_btn(btn_row, "启用/停用", self._cmd_toggle_cell_swap_item, "#455A64").pack(side="left", padx=2)
         self._mini_btn(btn_row, "删除选中", self._cmd_delete_cell_swap_item, "#C62828").pack(side="left", padx=2)
         self._mini_btn(btn_row, "清空全部", self._cmd_clear_all_cell_swaps, "#8E0000").pack(side="left", padx=2)
 
-        cols = ("cell", "action", "trigger", "status")
+        cols = ("cell", "action", "trigger", "restore", "status")
         self.tree_cell_swaps = ttk.Treeview(tab, columns=cols, show="headings", height=14)
         self.tree_cell_swaps.heading("cell", text="位置")
         self.tree_cell_swaps.heading("action", text="替换动作")
         self.tree_cell_swaps.heading("trigger", text="触发时机")
+        self.tree_cell_swaps.heading("restore", text="普通关恢复")
         self.tree_cell_swaps.heading("status", text="状态")
-        self.tree_cell_swaps.column("cell", width=80, anchor="center")
-        self.tree_cell_swaps.column("action", width=120, anchor="center")
-        self.tree_cell_swaps.column("trigger", width=110, anchor="center")
-        self.tree_cell_swaps.column("status", width=75, anchor="center")
+        self.tree_cell_swaps.column("cell", width=68, anchor="center")
+        self.tree_cell_swaps.column("action", width=95, anchor="center")
+        self.tree_cell_swaps.column("trigger", width=112, anchor="center")
+        self.tree_cell_swaps.column("restore", width=102, anchor="center")
+        self.tree_cell_swaps.column("status", width=62, anchor="center")
         self.tree_cell_swaps.pack(fill="both", expand=True)
 
         self.lbl_shovel_status = tk.Label(tab, text="", bg="#222831", fg="#FFD54F", font=("Microsoft YaHei UI", 8), anchor="w")
@@ -2479,9 +2483,10 @@ class EndlessControlCenterApp:
         use_boss_for_norm = bool(self.var_norm_use_boss_cells.get())
         watch_cols = {c - 1 for c, v in self.var_watch_cols.items() if v.get()}
         replant_cols = {c - 1 for c, v in self.var_replant_cols.items() if v.get()}
-        swap_map: Dict[Tuple[int, int], CellSwapTask] = {
-            (t.row, t.col): t for t in self.world_cfg.cell_swaps if t.enabled
-        }
+        swap_map: Dict[Tuple[int, int], List[CellSwapTask]] = {}
+        for t in self.world_cfg.cell_swaps:
+            if t.enabled:
+                swap_map.setdefault((t.row, t.col), []).append(t)
 
         # 1. 绘制卡槽编号、能量花与免补标记
         for s_idx in range(1, self.profile.seed_slot_count + 1):
@@ -2566,10 +2571,23 @@ class EndlessControlCenterApp:
                     b_txt = "/".join(t for t, _ in badges)
                     self._draw_shadow_text((x1 + x2) * 0.5, y1 + 10, f"[{b_txt}]", badges[0][1], size=8)
 
-                # 居中换植物徽章
+                # 居中换植物徽章（兼容同格并存 Boss 规则与普通关显式规则）
                 if pos in swap_map:
-                    task = swap_map[pos]
-                    sw_txt = f"铲→#{task.target_slot}" if task.target_slot > 0 else "铲空"
+                    cell_tasks = swap_map[pos]
+                    boss_t = next((t for t in cell_tasks if t.trigger == "boss"), None)
+                    norm_t = next((t for t in cell_tasks if t.trigger == "normal"), None)
+                    if boss_t is not None and norm_t is not None:
+                        b_dst = f"#{boss_t.target_slot}" if boss_t.target_slot > 0 else "空"
+                        n_dst = f"#{norm_t.target_slot}" if norm_t.target_slot > 0 else "空"
+                        sw_txt = f"B→{b_dst}/普→{n_dst}"
+                    else:
+                        task = boss_t or norm_t or cell_tasks[0]
+                        if task.trigger == "boss" and task.restore_on_other_level:
+                            b_dst = f"#{task.target_slot}" if task.target_slot > 0 else "空"
+                            r_dst = f"#{task.restore_slot}" if task.restore_slot > 0 else ("空" if task.restore_slot == 0 else "?")
+                            sw_txt = f"B→{b_dst}/复{r_dst}"
+                        else:
+                            sw_txt = f"铲→#{task.target_slot}" if task.target_slot > 0 else "铲空"
                     self._draw_shadow_text((x1 + x2) * 0.5, (y1 + y2) * 0.5, sw_txt, "#FF80AB", size=8)
 
         # 同步更新喂豆格摘要标签与选中格说明
@@ -2762,17 +2780,43 @@ class EndlessControlCenterApp:
     # ==========================================================================
 
     def _cmd_apply_cell_swap_selected(self) -> None:
-        """为当前画布选中的格子批量设置或更新「铲旧种新」换植物任务。"""
+        """为当前画布选中的格子批量设置或更新「铲旧种新」换植物任务（Boss 关任务自动记录原普通关植物以便切回自动恢复）。"""
         if self.world_cfg is None or not self.selected_cells:
             return
         raw_slot = self.var_quick_swap_slot.get()
         target_slot = 0 if "铲除" in raw_slot else int(raw_slot.split("#")[-1])
-        trigger = CELL_SWAP_TRIGGER_REV.get(self.var_quick_swap_trigger.get(), "once")
+        trigger = CELL_SWAP_TRIGGER_REV.get(self.var_quick_swap_trigger.get(), "boss")
 
-        existing = {(t.row, t.col): t for t in self.world_cfg.cell_swaps}
+        snap = self.world_cfg.snapshot
+        ign_set = set(self._get_current_ignored_slots())
+        # 按 (行, 列, 触发时机) 区分，支持同一格子分别配置 Boss 规则与普通关规则互不覆盖
+        existing = {(t.row, t.col, t.trigger): t for t in self.world_cfg.cell_swaps}
         for r, c in sorted(self.selected_cells):
-            existing[(r, c)] = CellSwapTask(row=r, col=c, target_slot=target_slot, trigger=trigger, enabled=True)
-        self.world_cfg.cell_swaps = sorted(existing.values(), key=lambda t: (t.col, t.row))
+            prev_task = existing.get((r, c, trigger))
+            restore_on = trigger == "boss"
+            restore_slot = prev_task.restore_slot if prev_task is not None else -1
+            restore_boss_feed = prev_task.restore_boss_feed if prev_task is not None else False
+            if restore_on:
+                spec = snap.cells.get(f"{r},{c}")
+                cur_eff = [s for s in spec.slot_indices if s not in ign_set] if spec is not None else []
+                if cur_eff and cur_eff[-1] != target_slot:
+                    restore_slot = int(cur_eff[-1])
+                elif spec is None and restore_slot < 0:
+                    restore_slot = 0
+                if spec is not None and spec.boss_feed_target:
+                    restore_boss_feed = True
+            existing[(r, c, trigger)] = CellSwapTask(
+                row=r,
+                col=c,
+                target_slot=target_slot,
+                trigger=trigger,
+                enabled=True,
+                restore_on_other_level=restore_on,
+                restore_slot=restore_slot,
+                restore_boss_feed=restore_boss_feed,
+                swapped_active=(prev_task.swapped_active if prev_task is not None else False),
+            )
+        self.world_cfg.cell_swaps = sorted(existing.values(), key=lambda t: (t.col, t.row, t.trigger))
         self._refresh_cell_swaps_tree()
         self._redraw_canvas()
         self._schedule_auto_apply()
@@ -2789,16 +2833,122 @@ class EndlessControlCenterApp:
         self._schedule_auto_apply()
 
     def _refresh_cell_swaps_tree(self) -> None:
-        """刷新右侧【场上换植物】任务列表。"""
+        """刷新右侧【场上换植物】任务列表（展示 Boss 换新动作及切回普通关自动恢复目标）。"""
         for iid in self.tree_cell_swaps.get_children():
             self.tree_cell_swaps.delete(iid)
         if self.world_cfg is None:
             return
+        snap = self.world_cfg.snapshot
         for idx, task in enumerate(self.world_cfg.cell_swaps):
-            act = f"铲旧 → 种#{task.target_slot}" if task.target_slot > 0 else "仅铲除腾空"
+            act = f"铲旧→种#{task.target_slot}" if task.target_slot > 0 else "仅铲除腾空"
             trig = CELL_SWAP_TRIGGER_LABELS.get(task.trigger, task.trigger)
-            st = "启用" if task.enabled else "已停用/完成"
-            self.tree_cell_swaps.insert("", "end", iid=str(idx), values=(f"{task.row + 1}行{task.col + 1}列", act, trig, st))
+            if task.trigger == "boss" and task.restore_on_other_level:
+                if task.restore_slot > 0:
+                    rst = f"普关→#{task.restore_slot}" + ("*" if task.swapped_active else "")
+                elif task.restore_slot == 0:
+                    rst = "普关→空地" + ("*" if task.swapped_active else "")
+                else:
+                    spec = snap.cells.get(f"{task.row},{task.col}")
+                    if spec is not None and task.target_slot > 0 and spec.slot_indices == [task.target_slot]:
+                        rst = "⚠请设恢复槽"
+                    else:
+                        rst = "自动记忆原槽"
+            else:
+                rst = "不自动恢复"
+            st = "启用" if task.enabled else "已停用"
+            self.tree_cell_swaps.insert(
+                "",
+                "end",
+                iid=str(idx),
+                values=(f"{task.row + 1}行{task.col + 1}列", act, trig, rst, st),
+            )
+
+    def _cmd_edit_cell_swap_restore(self) -> None:
+        """为选中的场上换植物任务设置切回普通关时的恢复策略（指定原卡槽 / 恢复为空地 / 关闭自动恢复）。"""
+        if self.world_cfg is None:
+            return
+        sel = self.tree_cell_swaps.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先在下方列表中选中一条或多条换植物任务。", parent=self.root)
+            return
+        idxs = [int(iid) for iid in sel if 0 <= int(iid) < len(self.world_cfg.cell_swaps)]
+        if not idxs:
+            return
+
+        first = self.world_cfg.cell_swaps[idxs[0]]
+        options = ["自动记忆原卡槽（Boss换前记录）", "关闭自动恢复（换完不恢复）", "普通关恢复为空地（铲除）"] + [
+            f"普通关恢复种回卡槽 #{i}" for i in range(1, self.profile.seed_slot_count + 1)
+        ]
+        if not first.restore_on_other_level:
+            init_opt = options[1]
+        elif first.restore_slot > 0 and first.restore_slot <= self.profile.seed_slot_count:
+            init_opt = f"普通关恢复种回卡槽 #{first.restore_slot}"
+        elif first.restore_slot == 0:
+            init_opt = options[2]
+        else:
+            init_opt = options[0]
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("设置普通关自动恢复植物")
+        dlg.configure(bg="#222831")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+
+        cells_label = "、".join(f"{self.world_cfg.cell_swaps[i].row + 1}行{self.world_cfg.cell_swaps[i].col + 1}列" for i in idxs[:5])
+        tk.Label(
+            dlg,
+            text=f"目标格子：{cells_label}\n选择打完 Boss 回到普通关时的自动恢复动作：",
+            bg="#222831",
+            fg="#ECEFF1",
+            font=("Microsoft YaHei UI", 9, "bold"),
+            justify="left",
+        ).pack(padx=14, pady=(12, 6), anchor="w")
+
+        var_choice = tk.StringVar(value=init_opt)
+        cmb = ttk.Combobox(dlg, textvariable=var_choice, values=options, width=32, state="readonly")
+        cmb.pack(padx=14, pady=6)
+
+        var_mark_pending = tk.BooleanVar(value=bool(first.swapped_active))
+        tk.Checkbutton(
+            dlg,
+            text="当前场上已处于 Boss 植物状态（勾选后下一普通关立刻恢复）",
+            variable=var_mark_pending,
+            bg="#222831",
+            fg="#FFE082",
+            selectcolor="#1A1F26",
+            activebackground="#222831",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(padx=14, pady=(2, 8), anchor="w")
+
+        def _confirm() -> None:
+            val = var_choice.get()
+            for i in idxs:
+                t = self.world_cfg.cell_swaps[i]
+                if "关闭自动恢复" in val:
+                    t.restore_on_other_level = False
+                    t.swapped_active = False
+                elif "恢复为空地" in val:
+                    t.restore_on_other_level = True
+                    t.restore_slot = 0
+                    t.swapped_active = bool(var_mark_pending.get())
+                elif "自动记忆" in val:
+                    t.restore_on_other_level = True
+                    t.restore_slot = -1
+                    t.swapped_active = bool(var_mark_pending.get())
+                elif "#" in val:
+                    t.restore_on_other_level = True
+                    t.restore_slot = int(val.split("#")[-1])
+                    t.swapped_active = bool(var_mark_pending.get())
+            dlg.destroy()
+            self._refresh_cell_swaps_tree()
+            self._redraw_canvas()
+            self._schedule_auto_apply()
+
+        bar = tk.Frame(dlg, bg="#222831")
+        bar.pack(fill="x", padx=14, pady=(4, 12))
+        self._mini_btn(bar, "确定应用", _confirm, "#2E7D32").pack(side="right", padx=4)
+        self._mini_btn(bar, "取消", dlg.destroy, "#546E7A").pack(side="right", padx=4)
 
     def _cmd_toggle_cell_swap_item(self) -> None:
         """切换选中换植物任务的启用状态。"""
