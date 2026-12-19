@@ -355,7 +355,9 @@ class EndlessBot:
             f"安全(二倍速={'开' if self.bot_cfg.get('auto_speed_up', True) else '关(1x)'},"
             f"右侧旗子={'开' if self.bot_cfg.get('click_right_flag_on_start', False) else '关'},"
             f"推车={'开' if self.safety_cfg.get('monitor_lawnmowers', True) else '关'},"
-            f"后排列={watch_cols},轮询={float(self.bot_cfg.get('poll_interval_sec', 2.0)):.1f}s)"
+            f"后排列={watch_cols},"
+            f"重开={'强退APP' if str(self.safety_cfg.get('restart_method', 'pause_restart')).strip().lower() == 'force_stop' else '局内重开'},"
+            f"轮询={float(self.bot_cfg.get('poll_interval_sec', 2.0)):.1f}s)"
         )
 
     def apply_runtime_config(
@@ -3042,30 +3044,30 @@ class EndlessBot:
                 logger.info("已成功重新开始第 %d 关，当前回到界面: %s", self.current_level, state.value)
                 return True, ""
 
-            # OCR 兜底：若未截取 btn_restart_confirm 模板，识别重开确认弹窗的“确定/确认/重新开始”按钮（严禁点击放弃/取消/钻石）
-            if state == BotState.UNKNOWN:
-                boxes = ocr_detect_text_boxes(cur_frame)
-                joined = " ".join(b.text for b in boxes)
-                if (
-                    boxes
-                    and not any(bad in joined for bad in ("钻", "购买", "充值", "支付"))
-                    and any(k in joined for k in ("重新开始", "重新挑战", "重玩", "确定", "确认"))
-                ):
-                    ok_btn = find_ocr_button(
-                        boxes,
-                        ("确定", "确认", "重新开始", "重玩", "是"),
-                        prefer_lower=True,
+            # OCR 兜底：若未截取 btn_restart_confirm 模板（即便弹窗半透明露出底层暂停键导致 state=IN_BATTLE 也照常识别），
+            # 自动识别重开二次确认弹窗的“确定/确认/重新开始”按钮（严禁点击放弃/取消/钻石）
+            boxes = ocr_detect_text_boxes(cur_frame)
+            joined = " ".join(b.text for b in boxes)
+            if (
+                boxes
+                and not any(bad in joined for bad in ("钻", "购买", "充值", "支付"))
+                and any(k in joined for k in ("重新开始", "重新挑战", "重玩", "确定", "确认"))
+            ):
+                ok_btn = find_ocr_button(
+                    boxes,
+                    ("确定", "确认", "重新开始", "重玩", "是"),
+                    prefer_lower=True,
+                )
+                if ok_btn is not None:
+                    logger.info(
+                        "OCR 兜底识别重开二次确认按钮 [%s] -> (%d, %d)",
+                        ok_btn.text,
+                        ok_btn.cx,
+                        ok_btn.cy,
                     )
-                    if ok_btn is not None:
-                        logger.info(
-                            "OCR 兜底识别重开二次确认按钮 [%s] -> (%d, %d)",
-                            ok_btn.text,
-                            ok_btn.cx,
-                            ok_btn.cy,
-                        )
-                        self.adb.tap(ok_btn.cx, ok_btn.cy)
-                        time.sleep(1.2)
-                        continue
+                    self.adb.tap(ok_btn.cx, ok_btn.cy)
+                    time.sleep(1.2)
+                    continue
 
             time.sleep(1.2)
 

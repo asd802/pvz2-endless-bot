@@ -99,6 +99,13 @@ CARD_SWAP_SCOPE_LABELS: Dict[str, str] = {
 }
 CARD_SWAP_SCOPE_REV: Dict[str, str] = {v: k for k, v in CARD_SWAP_SCOPE_LABELS.items()}
 
+# 重开本关方式英文编码与中文展示映射（避免英文选项导致误选强退游戏 APP）
+RESTART_METHOD_LABELS: Dict[str, str] = {
+    "pause_restart": "局内重开本关（暂停→重新开始，推荐）",
+    "force_stop": "强退重启APP（慎用：会退出游戏重新登录）",
+}
+RESTART_METHOD_REV: Dict[str, str] = {v: k for k, v in RESTART_METHOD_LABELS.items()}
+
 
 class _GuiLogHandler(logging.Handler):
     """线程安全日志处理器：将后台挂机线程日志推送至主线程队列供界面实时滚动展示。"""
@@ -1559,11 +1566,16 @@ class EndlessControlCenterApp:
             "单关连续重开上限:",
             lambda p: tk.Spinbox(p, from_=1, to=20, width=8, textvariable=self.var_max_retries),
         )
-        self.var_restart_method = tk.StringVar(value="pause_restart")
+        self.var_restart_method = tk.StringVar(value=RESTART_METHOD_LABELS["pause_restart"])
         self._add_form_row(
             grp_safe,
             "重开本关方式:",
-            lambda p: ttk.Combobox(p, textvariable=self.var_restart_method, state="readonly", values=["pause_restart", "force_stop"]),
+            lambda p: ttk.Combobox(
+                p,
+                textvariable=self.var_restart_method,
+                state="readonly",
+                values=list(RESTART_METHOD_LABELS.values()),
+            ),
         )
 
         # 3. 通用运行参数
@@ -2056,7 +2068,10 @@ class EndlessControlCenterApp:
             self.var_dmg_th.set(float(safe_c.get("battle_cell_damage_threshold", 0.48)))
             self.var_dmg_frames.set(int(safe_c.get("damage_confirm_frames", 2)))
             self.var_max_retries.set(int(safe_c.get("max_consecutive_level_retries", 5)))
-            self.var_restart_method.set(str(safe_c.get("restart_method", "pause_restart")))
+            raw_rm = str(safe_c.get("restart_method", "pause_restart")).strip().lower()
+            self.var_restart_method.set(
+                RESTART_METHOD_LABELS.get(raw_rm, RESTART_METHOD_LABELS["pause_restart"])
+            )
 
             self.var_auto_speed.set(bool(bot_c.get("auto_speed_up", True)))
             self.var_click_right_flag.set(bool(bot_c.get("click_right_flag_on_start", True)))
@@ -2185,7 +2200,10 @@ class EndlessControlCenterApp:
                     "battle_cell_damage_threshold": float(self.var_dmg_th.get()),
                     "damage_confirm_frames": max(1, int(self.var_dmg_frames.get())),
                     "max_consecutive_level_retries": max(1, int(self.var_max_retries.get())),
-                    "restart_method": str(self.var_restart_method.get()),
+                    "restart_method": RESTART_METHOD_REV.get(
+                        str(self.var_restart_method.get()).strip(),
+                        "force_stop" if "force_stop" in str(self.var_restart_method.get()) else "pause_restart",
+                    ),
                 },
             }
             return True
