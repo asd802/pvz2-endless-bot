@@ -9,8 +9,10 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import re
 import shutil
+import threading
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +21,8 @@ from typing import Any, Dict, List, Optional, Tuple
 import yaml
 
 logger = logging.getLogger(__name__)
+# 世界配置持久化互斥锁（防止 GUI 主线程与后台挂机线程并发写 world_config.json 导致文件截断或相互覆盖）
+_WORLD_SAVE_LOCK = threading.RLock()
 
 
 @dataclass
@@ -1189,24 +1193,47 @@ def save_world_config(
     root: Optional[Path] = None,
     update_last_selection: bool = True,
 ) -> Path:
-    """持久化指定「存档 × 世界」的完整配置到 world_config.json。"""
-    safe_save = sanitize_lineup_name(world_cfg.save_name, default="默认存档")
-    safe_world = sanitize_lineup_name(world_cfg.world_name, default="默认世界")
-    world_cfg.save_name = safe_save
-    world_cfg.world_name = safe_world
-    world_cfg.snapshot.profile_name = world_cfg.profile_name
-    world_cfg.snapshot.lineup_name = safe_world
-    world_cfg.updated_at = datetime.now().isoformat(timespec="seconds")
+    """线程安全地原子持久化指定「存档 × 世界」的完整配置到 world_config.json。"""
+    with _WORLD_SAVE_LOCK:
+        # 步骤 1：标准化存档名、世界名与快照元信息，并写入最新修改时间戳
+        safe_save = sanitize_lineup_name(world_cfg.save_name, default="默认存档")
+        safe_world = sanitize_lineup_name(world_cfg.world_name, default="默认世界")
+        world_cfg.save_name = safe_save
+        world_cfg.world_name = safe_world
+        world_cfg.snapshot.profile_name = world_cfg.profile_name
+        world_cfg.snapshot.lineup_name = safe_world
+        world_cfg.updated_at = datetime.now().isoformat(timespec="seconds")
 
-    world_dir = get_world_dir(world_cfg.profile_name, safe_save, safe_world, root=root, create=True)
-    cfg_file = world_dir / "world_config.json"
-    with cfg_file.open("w", encoding="utf-8") as f:
-        json.dump(world_cfg.to_dict(), f, ensure_ascii=False, indent=2)
+        # 步骤 2：先完整写入同目录临时文件再原子替换，杜绝并发写入或直接关黑框中断导致 JSON 半截损坏
+        world_dir = get_world_dir(world_cfg.profile_name, safe_save, safe_world, root=root, create=True)
+        cfg_file = world_dir / "world_config.json"
+        tmp_file = world_dir / f"world_config.{os.getpid()}.{threading.get_ident()}.tmp"
+        payload = world_cfg.to_dict()
+        try:
+            with tmp_file.open("w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_file, cfg_file)
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except OSError:
+                    pass
 
-    if update_last_selection:
-        save_last_endless_selection(world_cfg.profile_name, safe_save, safe_world, root=root)
-    logger.info("已保存无尽世界配置: [%s / %s] -> %s", safe_save, safe_world, cfg_file)
-    return cfg_file
+        # 步骤 3：同步记住当前选中的存档与世界，供下次启动自动定位
+        if update_last_selection:
+            save_last_endless_selection(world_cfg.profile_name, safe_save, safe_world, root=root)
+        logger.info(
+            "已保存无尽世界配置: [%s / %s] (换植物=%d条, 选卡换卡=%d条) -> %s",
+            safe_save,
+            safe_world,
+            len(world_cfg.cell_swaps),
+            len(world_cfg.card_swap_rules),
+            cfg_file,
+        )
+        return cfg_file
 
 
 def create_default_world_config(

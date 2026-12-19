@@ -1648,6 +1648,7 @@ class EndlessControlCenterApp:
 
         btn_row = tk.Frame(tab, bg="#222831")
         btn_row.pack(fill="x", pady=(0, 6))
+        self._mini_btn(btn_row, "💾 保存换植物", self._cmd_save_cell_swaps, "#2E7D32").pack(side="left", padx=2)
         self._mini_btn(btn_row, "📍 标定铲子", self._cmd_calib_shovel, "#1565C0").pack(side="left", padx=2)
         self._mini_btn(btn_row, "⚙ 恢复/起效关", self._cmd_edit_cell_swap_restore, "#00695C").pack(side="left", padx=2)
         self._mini_btn(btn_row, "启用/停用", self._cmd_toggle_cell_swap_item, "#455A64").pack(side="left", padx=2)
@@ -1669,9 +1670,17 @@ class EndlessControlCenterApp:
         self.tree_cell_swaps.column("restore", width=84, anchor="center")
         self.tree_cell_swaps.column("status", width=52, anchor="center")
         self.tree_cell_swaps.pack(fill="both", expand=True)
+        # 双击任务行直接打开【普通关恢复与起效关】编辑窗，提升编辑效率
+        self.tree_cell_swaps.bind("<Double-1>", lambda _e: self._cmd_edit_cell_swap_restore())
+
+        # 场上换植物保存状态指示条（展示已落盘条数与最近保存时间，重启脚本自动加载）
+        self.lbl_cell_swap_save_status = tk.Label(
+            tab, text="", bg="#222831", fg="#A5D6A7", font=("Microsoft YaHei UI", 8, "bold"), anchor="w"
+        )
+        self.lbl_cell_swap_save_status.pack(fill="x", pady=(5, 0))
 
         self.lbl_shovel_status = tk.Label(tab, text="", bg="#222831", fg="#FFD54F", font=("Microsoft YaHei UI", 8), anchor="w")
-        self.lbl_shovel_status.pack(fill="x", pady=(6, 0))
+        self.lbl_shovel_status.pack(fill="x", pady=(3, 0))
 
     def _build_tab_card_swaps(self, tab: tk.Frame) -> None:
         """构建【选卡阶段自动换卡】面板与共享植物卡片库管理器。"""
@@ -1773,6 +1782,7 @@ class EndlessControlCenterApp:
 
         act_row = tk.Frame(tab, bg="#222831")
         act_row.pack(fill="x")
+        self._mini_btn(act_row, "💾 保存换卡规则", self._cmd_save_card_swaps, "#2E7D32").pack(side="left", padx=2)
         self._mini_btn(act_row, "🔢 改起效关", self._cmd_edit_card_swap_min_level, "#00695C").pack(side="left", padx=2)
         self._mini_btn(act_row, "启用/停用", self._cmd_toggle_card_swap_rule, "#455A64").pack(side="left", padx=2)
         self._mini_btn(act_row, "删除选中规则", self._cmd_delete_card_swap_rule, "#C62828").pack(side="left", padx=2)
@@ -2080,11 +2090,31 @@ class EndlessControlCenterApp:
             self.var_poll_sec.set(float(bot_c.get("poll_interval_sec", 2.0)))
             self.var_watchdog_min.set(max(2, int(round(float(bot_c.get("expected_screen_timeout_sec", 600)) / 60.0))))
 
-            # 选卡换卡
+            # 选卡换卡与场上换植物快捷栏上次选择回显（重启后自动还原，避免总重置为 #1 / >=1关）
             self.var_card_swap_on.set(bool(self.world_cfg.card_swap_enabled))
             self.var_click_last_sel.set(bool(self.world_cfg.card_swap_click_last_selection))
+            ui_c = eff.get("ui", {}) if isinstance(eff.get("ui"), dict) else {}
+            valid_slots = list(self.cmb_quick_swap_slot["values"])
+            saved_slot = str(ui_c.get("quick_swap_slot", "")).strip()
+            saved_trig = str(ui_c.get("quick_swap_trigger", "")).strip()
+            saved_min = ui_c.get("quick_swap_min_level", None)
+            if (not saved_slot) and self.world_cfg.cell_swaps:
+                first_t = self.world_cfg.cell_swaps[0]
+                saved_slot = f"改种 #{first_t.target_slot}" if first_t.target_slot > 0 else "仅铲除(空)"
+                saved_trig = CELL_SWAP_TRIGGER_LABELS.get(first_t.trigger, CELL_SWAP_TRIGGER_LABELS["boss"])
+                saved_min = max(1, int(first_t.min_level))
+            if saved_slot in valid_slots:
+                self.var_quick_swap_slot.set(saved_slot)
+            if saved_trig in CELL_SWAP_TRIGGER_REV:
+                self.var_quick_swap_trigger.set(saved_trig)
+            if saved_min is not None:
+                try:
+                    self.var_quick_swap_min_level.set(max(1, int(saved_min)))
+                except (TypeError, ValueError):
+                    pass
 
             self._refresh_cell_swaps_tree()
+            self._update_cell_swap_save_status(saved_now=False)
             self._refresh_card_swaps_tree()
             self._refresh_slot_toggle_buttons()
             self._refresh_speed_toggle_button()
@@ -2136,6 +2166,11 @@ class EndlessControlCenterApp:
             ignored_slots = self._get_current_ignored_slots()
             replant_cols = sorted(c for c, v in self.var_replant_cols.items() if v.get())
             watch_cols = sorted(c for c, v in self.var_watch_cols.items() if v.get())
+
+            try:
+                quick_swap_min_lvl = max(1, int(self.var_quick_swap_min_level.get()))
+            except (tk.TclError, ValueError):
+                quick_swap_min_lvl = 1
 
             self.world_cfg.overrides = {
                 "bot": {
@@ -2205,11 +2240,18 @@ class EndlessControlCenterApp:
                         "force_stop" if "force_stop" in str(self.var_restart_method.get()) else "pause_restart",
                     ),
                 },
+                "ui": {
+                    "quick_swap_slot": str(self.var_quick_swap_slot.get()).strip(),
+                    "quick_swap_trigger": str(self.var_quick_swap_trigger.get()).strip(),
+                    "quick_swap_min_level": quick_swap_min_lvl,
+                },
             }
             return True
         except Exception as exc:
             if not silent:
                 messagebox.showerror("参数格式错误", f"请检查输入框中的数字格式：{exc}", parent=self.root)
+            else:
+                logger.warning("静默收集界面参数失败（请检查数字输入框格式）: %s", exc)
             return False
 
     def _on_progress_slider_changed(self, ranges: List[List[float]]) -> None:
@@ -2302,6 +2344,9 @@ class EndlessControlCenterApp:
             self.var_watchdog_min,
             self.var_card_swap_on,
             self.var_click_last_sel,
+            self.var_quick_swap_slot,
+            self.var_quick_swap_trigger,
+            self.var_quick_swap_min_level,
         ]
         tracked_vars.extend(self.var_replant_cols.values())
         tracked_vars.extend(self.var_watch_cols.values())
@@ -2364,6 +2409,7 @@ class EndlessControlCenterApp:
             return
         save_world_config(self.world_cfg, root=self.root_dir, update_last_selection=True)
         reloaded = self._push_hot_reload_to_bot(sync_level=True)
+        self._update_cell_swap_save_status(saved_now=True)
         ts = datetime.now().strftime("%H:%M:%S")
         if reloaded:
             self.lbl_run_status.config(
@@ -2382,6 +2428,72 @@ class EndlessControlCenterApp:
         if not self._collect_ui_into_world_config(silent=False):
             return False
         save_world_config(self.world_cfg, root=self.root_dir, update_last_selection=True)
+        self._update_cell_swap_save_status(saved_now=True)
+        return True
+
+    def _update_cell_swap_save_status(self, saved_now: bool = False) -> None:
+        """刷新【场上换植物】标签页底部的持久化状态提示，明确告知当前已保存的任务条数。"""
+        if not hasattr(self, "lbl_cell_swap_save_status") or self.world_cfg is None:
+            return
+        total = len(self.world_cfg.cell_swaps)
+        enabled_cnt = sum(1 for t in self.world_cfg.cell_swaps if t.enabled)
+        if total == 0:
+            ts = f"（{datetime.now().strftime('%H:%M:%S')} 已同步落盘）" if saved_now else ""
+            self.lbl_cell_swap_save_status.config(
+                text=f"当前无场上换植物任务{ts}（选格后点左下方【设为换植物】自动永久保存）",
+                fg="#B0BEC5",
+            )
+        else:
+            prefix = f"✅ 已保存 ({datetime.now().strftime('%H:%M:%S')})" if saved_now else "✅ 已从本地配置加载"
+            self.lbl_cell_swap_save_status.config(
+                text=f"{prefix}：共 {total} 条换植物任务（启用 {enabled_cnt} 条，重启脚本自动恢复）",
+                fg="#A5D6A7",
+            )
+
+    def _persist_world_list_change(self, action_label: str, show_dialog: bool = False) -> bool:
+        """同步立刻落盘场上换植物 / 选卡换卡改动并热更新状态机。
+
+        关键保证：即使其他标签页存在临时未填完的输入框导致全量表单校验跳过，
+        也强制将当前 world_cfg（含最新换植物与换卡列表）直接原子写入 world_config.json，
+        彻底杜绝“静默丢保存、重启脚本后规则消失”问题。
+        """
+        self._cancel_auto_apply()
+        if self.world_cfg is None:
+            return False
+
+        # 步骤 1：尽量同步全部界面参数；若其他页有暂态异常仅记录告警，绝不阻断换植物/换卡列表写盘
+        form_ok = self._collect_ui_into_world_config(silent=True)
+        if not form_ok:
+            logger.warning("[%s] 其他表单项暂未就绪，已跳过全量表单覆盖并直接落盘最新换植物/换卡配置", action_label)
+
+        # 步骤 2：原子落盘写入 world_config.json，并刷新运行中状态机与界面状态提示
+        cfg_path = save_world_config(self.world_cfg, root=self.root_dir, update_last_selection=True)
+        reloaded = self._push_hot_reload_to_bot(sync_level=True)
+        self._update_cell_swap_save_status(saved_now=True)
+
+        ts = datetime.now().strftime("%H:%M:%S")
+        swap_cnt = len(self.world_cfg.cell_swaps)
+        card_cnt = len(self.world_cfg.card_swap_rules)
+        if reloaded:
+            self.lbl_run_status.config(
+                text=f"🔥 【{action_label}】已立刻保存并热更新生效（换植物 {swap_cnt} 条 / 换卡 {card_cnt} 条，{ts}）"
+            )
+        else:
+            self.lbl_run_status.config(
+                text=f"✅ 【{action_label}】已立刻保存至本地（换植物 {swap_cnt} 条 / 换卡 {card_cnt} 条，{ts}）"
+            )
+
+        if show_dialog:
+            extra_note = "\n（注：运行中的挂机状态机已实时热更新生效！）" if reloaded else ""
+            warn_note = "\n⚠ 提示：其他参数页存在待检查输入项，本次已优先安全保存换植物/换卡列表。" if not form_ok else ""
+            messagebox.showinfo(
+                "保存成功",
+                f"已将【{self.current_save} / {self.current_world}】的配置永久保存（重启脚本自动恢复）：\n"
+                f"- 场上换植物任务：{swap_cnt} 条\n"
+                f"- 选卡换卡规则：{card_cnt} 条\n"
+                f"- 配置文件：{cfg_path}{extra_note}{warn_note}",
+                parent=self.root,
+            )
         return True
 
     def _get_current_ignored_slots(self) -> List[int]:
@@ -2812,9 +2924,20 @@ class EndlessControlCenterApp:
     # 场上换植物（铲旧种新）任务管理
     # ==========================================================================
 
+    def _cmd_save_cell_swaps(self) -> None:
+        """显式保存当前【场上换植物】任务列表与世界配置至磁盘，并弹出清晰保存结果反馈。"""
+        self._persist_world_list_change("保存场上换植物", show_dialog=True)
+
     def _cmd_apply_cell_swap_selected(self) -> None:
-        """为当前画布选中的格子批量设置或更新「铲旧种新」换植物任务（Boss 关任务自动记录原普通关植物以便切回自动恢复）。"""
-        if self.world_cfg is None or not self.selected_cells:
+        """为当前画布选中的格子批量设置或更新「铲旧种新」换植物任务并立刻持久化保存。"""
+        if self.world_cfg is None:
+            return
+        if not self.selected_cells:
+            messagebox.showinfo(
+                "请先选格",
+                "请先在左侧 5×9 草坪地图点击选中要替换的格子，再点击【设为换植物】！",
+                parent=self.root,
+            )
             return
         raw_slot = self.var_quick_swap_slot.get()
         target_slot = 0 if "铲除" in raw_slot else int(raw_slot.split("#")[-1])
@@ -2857,18 +2980,36 @@ class EndlessControlCenterApp:
         self.world_cfg.cell_swaps = sorted(existing.values(), key=lambda t: (t.col, t.row, t.trigger))
         self._refresh_cell_swaps_tree()
         self._redraw_canvas()
-        self._schedule_auto_apply()
+        # 立刻同步落盘写入 world_config.json，不再依赖 500ms 延迟防抖
+        self._persist_world_list_change("设为换植物")
 
     def _cmd_remove_cell_swap_selected(self) -> None:
-        """移除画布当前选中格子的场上换植物任务。"""
-        if self.world_cfg is None or not self.selected_cells:
+        """移除画布当前选中格子的场上换植物任务（执行前弹出二次确认并立刻落盘）。"""
+        if self.world_cfg is None:
+            return
+        if not self.selected_cells:
+            messagebox.showinfo("请先选格", "请先在左侧 5×9 地图选中要取消替换的格子。", parent=self.root)
+            return
+        matched = [t for t in self.world_cfg.cell_swaps if (t.row, t.col) in self.selected_cells]
+        if not matched:
+            messagebox.showinfo("提示", "当前选中的格子没有设置场上换植物任务。", parent=self.root)
+            return
+        cells_txt = "、".join(f"{t.row + 1}行{t.col + 1}列" for t in matched[:6])
+        if len(matched) > 6:
+            cells_txt += f" 等共 {len(matched)} 条"
+        ok = messagebox.askyesno(
+            "确认取消换植物任务",
+            f"是否确认删除所选格子的场上换植物任务（{cells_txt}）？\n影响：删除后进关时不再自动铲换这些格子。",
+            parent=self.root,
+        )
+        if not ok:
             return
         self.world_cfg.cell_swaps = [
             t for t in self.world_cfg.cell_swaps if (t.row, t.col) not in self.selected_cells
         ]
         self._refresh_cell_swaps_tree()
         self._redraw_canvas()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("取消换植物")
 
     def _refresh_cell_swaps_tree(self) -> None:
         """刷新右侧【场上换植物】任务列表（展示 Boss 换新动作及切回普通关自动恢复目标）。"""
@@ -2999,7 +3140,7 @@ class EndlessControlCenterApp:
             dlg.destroy()
             self._refresh_cell_swaps_tree()
             self._redraw_canvas()
-            self._schedule_auto_apply()
+            self._persist_world_list_change("更新换植物恢复/起效关")
 
         bar = tk.Frame(dlg, bg="#222831")
         bar.pack(fill="x", padx=14, pady=(4, 12))
@@ -3007,7 +3148,7 @@ class EndlessControlCenterApp:
         self._mini_btn(bar, "取消", dlg.destroy, "#546E7A").pack(side="right", padx=4)
 
     def _cmd_toggle_cell_swap_item(self) -> None:
-        """切换选中换植物任务的启用状态。"""
+        """切换选中换植物任务的启用状态并立刻落盘保存。"""
         if self.world_cfg is None:
             return
         sel = self.tree_cell_swaps.selection()
@@ -3019,10 +3160,10 @@ class EndlessControlCenterApp:
                 self.world_cfg.cell_swaps[idx].enabled = not self.world_cfg.cell_swaps[idx].enabled
         self._refresh_cell_swaps_tree()
         self._redraw_canvas()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("切换换植物任务状态")
 
     def _cmd_delete_cell_swap_item(self) -> None:
-        """删除选中的场上换植物任务（执行前弹出二次确认）。"""
+        """删除选中的场上换植物任务（执行前弹出二次确认并立刻落盘）。"""
         if self.world_cfg is None:
             return
         sel = self.tree_cell_swaps.selection()
@@ -3039,10 +3180,10 @@ class EndlessControlCenterApp:
         self.world_cfg.cell_swaps = [t for i, t in enumerate(self.world_cfg.cell_swaps) if i not in remove_idxs]
         self._refresh_cell_swaps_tree()
         self._redraw_canvas()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("删除换植物任务")
 
     def _cmd_clear_all_cell_swaps(self) -> None:
-        """清空本世界全部场上换植物任务（执行前弹出二次确认）。"""
+        """清空本世界全部场上换植物任务（执行前弹出二次确认并立刻落盘）。"""
         if self.world_cfg is None or not self.world_cfg.cell_swaps:
             return
         ok = messagebox.askyesno(
@@ -3055,7 +3196,7 @@ class EndlessControlCenterApp:
         self.world_cfg.cell_swaps.clear()
         self._refresh_cell_swaps_tree()
         self._redraw_canvas()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("清空换植物任务")
 
     # ==========================================================================
     # 共享卡片图库 & 选卡阶段换卡规则管理
@@ -3169,8 +3310,12 @@ class EndlessControlCenterApp:
         self._picked_card_point = None
         self.lbl_rule_point.config(text="固定坐标兜底：未设", fg="#B0BEC5")
 
+    def _cmd_save_card_swaps(self) -> None:
+        """显式保存当前【选卡换卡】规则列表与世界配置至磁盘，并弹出清晰保存结果反馈。"""
+        self._persist_world_list_change("保存选卡换卡规则", show_dialog=True)
+
     def _cmd_add_card_swap_rule(self) -> None:
-        """新增一条选卡阶段换卡规则到当前世界。"""
+        """新增一条选卡阶段换卡规则到当前世界并立刻持久化保存。"""
         if self.world_cfg is None:
             return
         scope = CARD_SWAP_SCOPE_REV.get(self.var_rule_scope.get(), "boss")
@@ -3195,7 +3340,7 @@ class EndlessControlCenterApp:
         self.world_cfg.card_swap_rules.append(rule)
         self._cmd_clear_card_point()
         self._refresh_card_swaps_tree()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("新增选卡换卡规则")
 
     def _refresh_card_swaps_tree(self) -> None:
         """刷新右侧【选卡换卡】规则表格。"""
@@ -3241,10 +3386,10 @@ class EndlessControlCenterApp:
         for i in idxs:
             self.world_cfg.card_swap_rules[i].min_level = max(1, int(val))
         self._refresh_card_swaps_tree()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("修改选卡换卡起效关")
 
     def _cmd_toggle_card_swap_rule(self) -> None:
-        """切换所选选卡换卡规则的启用状态。"""
+        """切换所选选卡换卡规则的启用状态并立刻落盘保存。"""
         if self.world_cfg is None:
             return
         sel = self.tree_card_swaps.selection()
@@ -3255,10 +3400,10 @@ class EndlessControlCenterApp:
             if 0 <= idx < len(self.world_cfg.card_swap_rules):
                 self.world_cfg.card_swap_rules[idx].enabled = not self.world_cfg.card_swap_rules[idx].enabled
         self._refresh_card_swaps_tree()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("切换选卡换卡规则状态")
 
     def _cmd_delete_card_swap_rule(self) -> None:
-        """删除所选选卡换卡规则（执行前弹出二次确认）。"""
+        """删除所选选卡换卡规则（执行前弹出二次确认并立刻落盘）。"""
         if self.world_cfg is None:
             return
         sel = self.tree_card_swaps.selection()
@@ -3274,7 +3419,7 @@ class EndlessControlCenterApp:
         drop = {int(iid) for iid in sel}
         self.world_cfg.card_swap_rules = [r for i, r in enumerate(self.world_cfg.card_swap_rules) if i not in drop]
         self._refresh_card_swaps_tree()
-        self._schedule_auto_apply()
+        self._persist_world_list_change("删除选卡换卡规则")
 
     # ==========================================================================
     # 设备 / 存档 / 世界 切换与增删改复制（全部删除操作严格带二次确认）
@@ -4260,7 +4405,17 @@ class EndlessControlCenterApp:
                     self.world_cfg.current_level = wc.current_level
                     self.var_cur_level.set(wc.current_level)
                     self.world_cfg.patches_captured_at = wc.patches_captured_at
-                    self.world_cfg.cell_swaps = wc.cell_swaps
+                    # 仅按 (row, col, trigger) 增量同步后台运行态，绝不整表覆盖冲掉用户刚在界面上新增的换植物任务
+                    if wc is not self.world_cfg:
+                        remote_map = {(t.row, t.col, t.trigger): t for t in wc.cell_swaps}
+                        for local_t in self.world_cfg.cell_swaps:
+                            rem = remote_map.get((local_t.row, local_t.col, local_t.trigger))
+                            if rem is not None:
+                                local_t.swapped_active = rem.swapped_active
+                                local_t.enabled = rem.enabled
+                                if rem.restore_slot >= 0 and local_t.restore_slot < 0:
+                                    local_t.restore_slot = rem.restore_slot
+                                local_t.restore_boss_feed = rem.restore_boss_feed
                     self.world_cfg.snapshot.captured_at = wc.snapshot.captured_at
                     self.world_cfg.snapshot.empty_patch_files = list(wc.snapshot.empty_patch_files)
                     self.world_cfg.snapshot.lawnmower_patch_files = dict(wc.snapshot.lawnmower_patch_files)
@@ -4269,6 +4424,7 @@ class EndlessControlCenterApp:
                         if cur_spec is not None and spec.patch_file:
                             cur_spec.patch_file = spec.patch_file
                     self._refresh_cell_swaps_tree()
+                    self._update_cell_swap_save_status(saved_now=False)
                     self._redraw_canvas()
                 finally:
                     self._loading_ui = prev_loading
