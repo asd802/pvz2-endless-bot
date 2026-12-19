@@ -126,6 +126,8 @@ boss:
   boss_max_feeds_per_level: 0
   # Boss 关保底留豆数（默认 0=全交）
   boss_min_keep_beans: 0
+  # Boss 血条清空（或击杀后血条消失）后是否自动停止继续喂豆（默认 true，避免过关爆炸/收尾动画期浪费能量豆）
+  stop_feed_on_boss_hp_empty: true
   # 两次喂豆之间的最小冷却间隔（秒），防止短时间连点把豆全交完
   feed_interval_sec: 4.5
   # 喂豆后检测到豆数未减少且 [豆] 格植物疑似被吃空时，是否自动先补种该格植物

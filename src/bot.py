@@ -45,12 +45,14 @@ from src.vision import (
     compute_frame_diff_score,
     compute_patch_detail_ratio,
     crop_rect,
+    detect_boss_hp_bar_layout,
     find_dropped_plant_food_points,
     find_ocr_button,
     get_ready_plant_food_rects,
     has_slot_number_decreased,
     imwrite_unicode,
     is_seed_slot_ready,
+    measure_boss_hp_bar,
     measure_plant_food_ratios,
     measure_seed_slot_hsv,
     ocr_detect_text_boxes,
@@ -260,6 +262,16 @@ class EndlessBot:
         self._warned_no_right_flag: bool = False
         # 非战斗 UNKNOWN 画面 OCR 兜底识别节流时间戳（战斗中不触发，零性能影响）
         self._last_state_ocr_at: float = 0.0
+        # 本局 Boss 血条自动追踪状态（锁定顶部血条与骷髅锚点，确认血条清空/消失后本关停止继续喂豆）
+        self._boss_hp_bar_rect: Optional[Rect] = None
+        self._boss_hp_anchor_rect: Optional[Rect] = None
+        self._boss_hp_anchor_patch: Optional[np.ndarray] = None
+        self._boss_hp_peak_fill: float = 0.0
+        self._boss_hp_last_fill: Optional[float] = None
+        self._boss_hp_empty_hits: int = 0
+        self._boss_hp_gone_hits: int = 0
+        self._boss_hp_depleted: bool = False
+        self._last_boss_hp_log_at: float = 0.0
         # 最近一次识别到 IN_BATTLE 界面的时间戳（用于拦截战斗中单帧遮挡误触发 OCR 补给选卡）
         self._last_battle_seen_at: float = 0.0
         # 连续处于 UNKNOWN 状态的起始时间戳、上次诊断日志时间与最近 OCR 摘要（防止界面卡住时静默无日志）
@@ -316,6 +328,15 @@ class EndlessBot:
         self._right_flag_attempts = 0
         self._next_right_flag_try_at = 0.0
         self._boss_swapped_cells_this_level.clear()
+        self._boss_hp_bar_rect = None
+        self._boss_hp_anchor_rect = None
+        self._boss_hp_anchor_patch = None
+        self._boss_hp_peak_fill = 0.0
+        self._boss_hp_last_fill = None
+        self._boss_hp_empty_hits = 0
+        self._boss_hp_gone_hits = 0
+        self._boss_hp_depleted = False
+        self._last_boss_hp_log_at = 0.0
 
     def _is_stopped(self) -> bool:
         """判断外部控制端是否已请求停止挂机。"""
@@ -421,6 +442,7 @@ class EndlessBot:
             f"(优先={bool(self.boss_cfg.get('boss_feed_first', True))},"
             f"延迟={float(self.boss_cfg.get('boss_feed_start_delay_sec', 2.0)):.1f}s,"
             f"冷却={float(self.boss_cfg.get('feed_interval_sec', 4.5)):.1f}s,"
+            f"空血停喂={'开' if self.boss_cfg.get('stop_feed_on_boss_hp_empty', True) else '关'},"
             f"格={boss_cells}) | "
             f"普通喂豆={'开' if self.normal_feed_cfg.get('enabled', False) else '关'}"
             f"(区=[{norm_ranges_txt}],延迟={float(self.normal_feed_cfg.get('start_delay_sec', 5.0)):.1f}s,"
@@ -2083,6 +2105,149 @@ class EndlessBot:
                 return True
         return False
 
+    def _update_boss_hp_status(
+        self,
+        frame: np.ndarray,
+        boss_bar_hit: Optional[MatchResult] = None,
+    ) -> bool:
+        """实时追踪 Boss 血条剩余填充率与左侧静态锚点，确认血条清空或整体消失后锁存本关停喂状态。
+
+        返回 True 表示已确认 Boss 血条清空/消失（应停止喂豆）；False 表示 Boss 仍存活或尚未锁定血条。
+        """
+        if not self.is_boss_level:
+            return False
+        if not bool(self.boss_cfg.get("stop_feed_on_boss_hp_empty", True)):
+            return False
+        if self._boss_hp_depleted:
+            return True
+        if frame is None or frame.size == 0:
+            return False
+
+        now = time.time()
+
+        # 步骤 1：尚未锁定本局 Boss 血条区域时，结合 boss_hp_bar 模板（或标准顶部 HUD 带）定位并校验活体血柱
+        if self._boss_hp_bar_rect is None:
+            hit = boss_bar_hit
+            if hit is None and self.matcher.has_template("boss_hp_bar"):
+                hit = self.matcher.match(frame, "boss_hp_bar", threshold=0.62)
+            layout = detect_boss_hp_bar_layout(frame, hit.rect if hit is not None else None)
+            if layout is None:
+                return False
+            bar_rect, anchor_rect = layout
+            metrics = measure_boss_hp_bar(frame, bar_rect)
+            # 仅在明确检出有效彩色血柱（整体>=15% 且左端血头>=35%）后才锁定，确保绝不误锁空白背景
+            if metrics is None or metrics["fill_ratio"] < 0.15 or metrics["head_fill_ratio"] < 0.35:
+                return False
+            self._boss_hp_bar_rect = bar_rect
+            self._boss_hp_anchor_rect = anchor_rect
+            self._boss_hp_anchor_patch = crop_rect(frame, anchor_rect)
+            self._boss_hp_peak_fill = metrics["fill_ratio"]
+            self._boss_hp_last_fill = metrics["fill_ratio"]
+            logger.info(
+                "第 %d 关 (Boss关) 已自动锁定 Boss 血条区域 (%d,%d)-(%d,%d) | 初始填充=%.1f%% (头部=%.1f%%)，血条清空后将自动停喂",
+                self.current_level,
+                bar_rect.x1,
+                bar_rect.y1,
+                bar_rect.x2,
+                bar_rect.y2,
+                metrics["fill_ratio"] * 100.0,
+                metrics["head_fill_ratio"] * 100.0,
+            )
+            return False
+
+        # 步骤 2：每拍监测已锁定血条的填充率、左端残留血头、暗槽占比与静态骷髅锚点相似度
+        metrics = measure_boss_hp_bar(frame, self._boss_hp_bar_rect)
+        if metrics is None:
+            return False
+        fill_ratio = metrics["fill_ratio"]
+        head_fill = metrics["head_fill_ratio"]
+        dark_ratio = metrics["dark_ratio"]
+        self._boss_hp_last_fill = fill_ratio
+        if fill_ratio > self._boss_hp_peak_fill:
+            self._boss_hp_peak_fill = fill_ratio
+
+        anchor_sim = 1.0
+        if self._boss_hp_anchor_rect is not None and self._boss_hp_anchor_patch is not None:
+            cur_anchor = crop_rect(frame, self._boss_hp_anchor_rect)
+            anchor_sim = compare_patch_similarity(cur_anchor, self._boss_hp_anchor_patch)
+
+        # 路径 1：血条仍在屏幕上，但彩色血柱已扣减至见底（整条<=2.5% 且左端头部<=6% 且暗槽>=45%，抗单帧受击白闪）
+        is_empty_trough = (fill_ratio <= 0.025) and (head_fill <= 0.06) and (dark_ratio >= 0.45)
+        if is_empty_trough:
+            self._boss_hp_empty_hits += 1
+            self._boss_hp_gone_hits = 0
+            logger.info(
+                "第 %d 关 (Boss关) 疑似 Boss 血条清空 (fill=%.1f%%, 头部=%.1f%%, 暗槽=%.1f%%, 锚点=%.2f) | 连续确认=%d/2",
+                self.current_level,
+                fill_ratio * 100.0,
+                head_fill * 100.0,
+                dark_ratio * 100.0,
+                anchor_sim,
+                self._boss_hp_empty_hits,
+            )
+            if self._boss_hp_empty_hits >= 2:
+                self._boss_hp_depleted = True
+                logger.info(
+                    "第 %d 关 (Boss关) 已确认 Boss 血条清空 (fill=%.1f%%, 头部=%.1f%%, 暗槽=%.1f%%)，本关停止继续喂豆！",
+                    self.current_level,
+                    fill_ratio * 100.0,
+                    head_fill * 100.0,
+                    dark_ratio * 100.0,
+                )
+                return True
+            return False
+
+        # 路径 2：Boss 被击杀后整个顶部血条与骷髅头 HUD 整体消失（锚点相似度骤降且模板消失，至少进战 10s 或已喂过豆防开局闪烁）
+        tpl_still_visible = False
+        if boss_bar_hit is not None:
+            tpl_still_visible = True
+        elif self.matcher.has_template("boss_hp_bar"):
+            tpl_still_visible = self.matcher.match(frame, "boss_hp_bar", threshold=0.58) is not None
+
+        elapsed_battle = (now - self._battle_started_at) if self._battle_started_at > 0 else 0.0
+        is_hud_gone = (
+            (not tpl_still_visible)
+            and (elapsed_battle >= 10.0 or self._boss_feeds_this_level >= 1)
+            and (anchor_sim < 0.48)
+            and (head_fill <= 0.35 or anchor_sim < 0.40)
+        )
+        if is_hud_gone:
+            self._boss_hp_gone_hits += 1
+            self._boss_hp_empty_hits = 0
+            logger.info(
+                "第 %d 关 (Boss关) 疑似 Boss 血条整体消失 (锚点=%.2f, fill=%.1f%%, 头部=%.1f%%) | 连续确认=%d/3",
+                self.current_level,
+                anchor_sim,
+                fill_ratio * 100.0,
+                head_fill * 100.0,
+                self._boss_hp_gone_hits,
+            )
+            if self._boss_hp_gone_hits >= 3:
+                self._boss_hp_depleted = True
+                logger.info(
+                    "第 %d 关 (Boss关) 已确认 Boss 血条整体消失 (锚点=%.2f)，判定 Boss 已击杀，本关停止继续喂豆！",
+                    self.current_level,
+                    anchor_sim,
+                )
+                return True
+            return False
+
+        # Boss 血条仍明显存活：清零疑似计数，并低频记录血量变化供调试追踪
+        self._boss_hp_empty_hits = 0
+        self._boss_hp_gone_hits = 0
+        if now - self._last_boss_hp_log_at >= 12.0:
+            self._last_boss_hp_log_at = now
+            logger.debug(
+                "第 %d 关 Boss 血条追踪: fill=%.1f%% (峰值=%.1f%%, 头部=%.1f%%, 暗槽=%.1f%%, 锚点=%.2f)",
+                self.current_level,
+                fill_ratio * 100.0,
+                self._boss_hp_peak_fill * 100.0,
+                head_fill * 100.0,
+                dark_ratio * 100.0,
+                anchor_sim,
+            )
+        return False
+
     def _try_feed_plant_food(self, frame: np.ndarray) -> bool:
         """统一处理 Boss 关与普通关的独立喂豆时机，并在每次喂豆后实测校验豆数是否真正减少。
 
@@ -2103,6 +2268,10 @@ class EndlessBot:
         if self.is_boss_level:
             if not bool(self.boss_cfg.get("auto_feed_plant_food", True)):
                 return False
+            # Boss 血条已确认清空/消失（或刚检出疑似清空等待下帧复核）时立即停喂，避免 Boss 爆炸/过关动画期浪费豆
+            if bool(self.boss_cfg.get("stop_feed_on_boss_hp_empty", True)):
+                if self._boss_hp_depleted or self._boss_hp_empty_hits > 0 or self._boss_hp_gone_hits > 0:
+                    return False
             boss_start_delay = float(self.boss_cfg.get("boss_feed_start_delay_sec", 2.0))
             if now - self._battle_started_at < boss_start_delay:
                 return False
@@ -4050,8 +4219,10 @@ class EndlessBot:
                     "提示：已开启【开局自动点击右侧旗子】，但尚未标定坐标或截取模板；请到【设备/校准/飞书】点【7. 标定右侧旗子坐标】或截取 btn_right_flag。"
                 )
 
-        # 步骤 2（最高安全优先）：每拍必先运行【小推车基线锁定 + 按行存活数重开 + 小推车失守重开】
+        # 步骤 2（最高安全优先）：每拍必先运行【Boss血条追踪 + 小推车基线锁定 + 按行存活数重开 + 小推车失守重开】
         # 严禁放在喂豆/换植物早退之后，彻底杜绝 Boss 关喂豆循环跳过安全监测导致未触发失败重开
+        if self.is_boss_level and speed_ready:
+            self._update_boss_hp_status(latest_frame, boss_bar_hit=meta.get("boss_bar_hit"))
         lineup_enabled = bool(self.lineup_cfg.get("enabled", True)) and self.lineup_manager.snapshot is not None
         start_replant_delay = float(self.lineup_cfg.get("battle_start_replant_delay_sec", 5.0))
         start_scan_done = (not lineup_enabled) or (self._replanted_for_level == self.current_level)
@@ -4452,6 +4623,29 @@ class EndlessBot:
                 2,
             )
 
+        # 若当前为 Boss 关或画面命中 Boss 血条，在诊断图上标出自动锁定的 Boss 血条与剩余填充率
+        boss_hp_diag: Optional[Dict[str, float]] = None
+        diag_boss_hit = meta.get("boss_bar_hit")
+        if self.is_boss_level or diag_boss_hit is not None:
+            diag_bar_rect = self._boss_hp_bar_rect
+            if diag_bar_rect is None:
+                layout_d = detect_boss_hp_bar_layout(frame, diag_boss_hit.rect if diag_boss_hit is not None else None)
+                if layout_d is not None:
+                    diag_bar_rect = layout_d[0]
+            if diag_bar_rect is not None:
+                boss_hp_diag = measure_boss_hp_bar(frame, diag_bar_rect)
+                if boss_hp_diag is not None:
+                    cv2.rectangle(canvas, (diag_bar_rect.x1, diag_bar_rect.y1), (diag_bar_rect.x2, diag_bar_rect.y2), (0, 128, 255), 2)
+                    cv2.putText(
+                        canvas,
+                        f"BOSS:{boss_hp_diag['fill_ratio'] * 100:.0f}% H:{boss_hp_diag['head_fill_ratio'] * 100:.0f}%",
+                        (diag_bar_rect.x1, max(18, diag_bar_rect.y1 - 4)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.48,
+                        (0, 165, 255),
+                        2,
+                    )
+
         mower_th = float(self.safety_cfg.get("lawnmower_match_threshold", 0.52))
         for row_idx, mr in enumerate(self.profile.lawnmower_rects):
             sc = mower_scores.get(row_idx)
@@ -4524,6 +4718,7 @@ class EndlessBot:
             "pf_total": len(self.profile.plant_food_rects),
             "pf_ratios": pf_ratios,
             "progress_pct": prog_pct,
+            "boss_hp": boss_hp_diag,
             "mower_scores": {k + 1: round(v, 3) for k, v in sorted(mower_scores.items())},
             "slot_stats": slot_stats,
             "cell_missing": miss_list,

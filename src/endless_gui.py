@@ -1174,6 +1174,19 @@ class EndlessControlCenterApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w")
 
+        self.var_stop_feed_boss_hp_empty = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            grp_boss,
+            text="Boss 血条清空后自动停止喂豆（省豆防过关爆炸动画期继续交豆）",
+            variable=self.var_stop_feed_boss_hp_empty,
+            bg="#222831",
+            fg="#80DEEA",
+            selectcolor="#1A1F26",
+            activebackground="#222831",
+            activeforeground="#80DEEA",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(anchor="w")
+
         self.var_boss_start_delay = tk.DoubleVar(value=2.0)
         self._add_form_row(
             grp_boss,
@@ -2133,6 +2146,7 @@ class EndlessControlCenterApp:
             self.var_boss_feed_on.set(bool(boss_c.get("auto_feed_plant_food", True)))
             self.var_boss_feed_first.set(bool(boss_c.get("boss_feed_first", True)))
             self.var_replant_eaten_feed.set(bool(boss_c.get("replant_eaten_feed_target", True)))
+            self.var_stop_feed_boss_hp_empty.set(bool(boss_c.get("stop_feed_on_boss_hp_empty", True)))
             self.var_boss_start_delay.set(float(boss_c.get("boss_feed_start_delay_sec", 2.0)))
             self.var_boss_max_feeds.set(int(boss_c.get("boss_max_feeds_per_level", 0)))
             self.var_boss_feed_interval.set(float(boss_c.get("feed_interval_sec", 4.5)))
@@ -2346,6 +2360,7 @@ class EndlessControlCenterApp:
                     "auto_feed_plant_food": bool(self.var_boss_feed_on.get()),
                     "boss_feed_first": bool(self.var_boss_feed_first.get()),
                     "replant_eaten_feed_target": bool(self.var_replant_eaten_feed.get()),
+                    "stop_feed_on_boss_hp_empty": bool(self.var_stop_feed_boss_hp_empty.get()),
                     "boss_feed_start_delay_sec": max(0.0, float(self.var_boss_start_delay.get())),
                     "boss_max_feeds_per_level": max(0, int(self.var_boss_max_feeds.get())),
                     "boss_min_keep_beans": max(0, int(self.var_boss_keep_beans.get())),
@@ -2445,6 +2460,7 @@ class EndlessControlCenterApp:
             self.var_boss_feed_on,
             self.var_boss_feed_first,
             self.var_replant_eaten_feed,
+            self.var_stop_feed_boss_hp_empty,
             self.var_boss_start_delay,
             self.var_boss_max_feeds,
             self.var_boss_feed_interval,
@@ -4135,6 +4151,12 @@ class EndlessControlCenterApp:
             win.transient(self.root)
 
             prog_txt = f"{report['progress_pct']:.1f}%" if report["progress_pct"] is not None else "未校准/未读取"
+            boss_hp_d = report.get("boss_hp")
+            boss_hp_txt = (
+                f"   |   Boss血条：填充{boss_hp_d['fill_ratio'] * 100:.1f}% / 头部{boss_hp_d['head_fill_ratio'] * 100:.1f}% / 暗槽{boss_hp_d['dark_ratio'] * 100:.1f}%"
+                if isinstance(boss_hp_d, dict)
+                else ""
+            )
             slot_txt = " | ".join(
                 f"#{s['slot']}(S{int(s['sat'])}/V{int(s['val'])}" + (f"/数{s['nums']}" if s["is_lily"] else "") + ")"
                 for s in report["slot_stats"]
@@ -4145,7 +4167,7 @@ class EndlessControlCenterApp:
             summary = (
                 f"识别状态：{report['state']}（命中模板：{report['hit_template'] or '无'}）   |   "
                 f"底部能量豆：{report['pf_ready']}/{report['pf_total']} 颗（绿占比={report['pf_ratios']}）   |   "
-                f"顶部进度条：{prog_txt}\n"
+                f"顶部进度条：{prog_txt}{boss_hp_txt}\n"
                 f"小推车分数：{report['mower_scores'] or '未采样基准'}   |   卡槽亮度：{slot_txt}\n"
                 f"补阵排查 → [红框会补]: {miss_str}  |  [橙框低分未达阈值]: {border_str}  |  [紫框被跳过]: {skip_str}"
             )

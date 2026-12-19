@@ -557,6 +557,191 @@ def read_level_progress_percent(
     return round(max(0.0, min(100.0, pct)), 1)
 
 
+def detect_boss_hp_bar_layout(
+    frame: np.ndarray,
+    boss_hit_rect: Optional[Rect] = None,
+) -> Optional[Tuple[Rect, Rect]]:
+    """自动定位顶部僵王 Boss 血条内部填充区与左侧静态骷髅锚点 (bar_rect, anchor_rect)。
+
+    兼容用户截取的三种 boss_hp_bar 模板形态（仅骷髅头、骷髅+血条、纯血条）以及无模板兜底：
+    - 仅在画面顶部确实存在连续水平高饱和高亮彩色血条（兼容红/橙/黄/绿/蓝/紫全阶段血条色）时返回坐标；
+    - 自动跳过左侧纵向高出细血条的僵尸头图标，防止绿色僵尸头残留在血条框内导致空血漏判。
+    """
+    if frame is None or frame.size == 0:
+        return None
+
+    fh, fw = frame.shape[:2]
+    if fh < 100 or fw < 200:
+        return None
+
+    # 步骤 1：根据 boss_hp_bar 模板命中位置（或标准顶部 HUD 范围）确定候选血条搜索带
+    wide_tpl_threshold = max(90, int(fw * 0.08))
+    if boss_hit_rect is not None:
+        if boss_hit_rect.width >= wide_tpl_threshold:
+            sx1 = max(0, boss_hit_rect.x1)
+            sx2 = min(int(fw * 0.64), max(boss_hit_rect.x2, boss_hit_rect.x1 + int(fw * 0.28)))
+        else:
+            # 模板仅为左侧骷髅/标志：血条紧邻其右侧横向延伸
+            sx1 = max(0, boss_hit_rect.x2 - max(4, boss_hit_rect.width // 6))
+            sx2 = min(int(fw * 0.64), boss_hit_rect.x2 + int(fw * 0.30))
+        sy1 = max(0, boss_hit_rect.y1 - 4)
+        sy2 = min(int(fh * 0.16), boss_hit_rect.y2 + 4)
+    else:
+        sx1 = int(fw * 0.205)
+        sx2 = int(fw * 0.56)
+        sy1 = int(fh * 0.020)
+        sy2 = int(fh * 0.105)
+
+    if sx2 - sx1 < 40 or sy2 - sy1 < 8:
+        return None
+
+    search_roi = Rect(x1=sx1, y1=sy1, x2=sx2, y2=sy2)
+    patch = crop_rect(frame, search_roi)
+    ph, pw = patch.shape[:2]
+    if ph < 6 or pw < 40:
+        return None
+
+    # 步骤 2：提取所有阶段通用彩色血条像素（S>=105 且 V>=115，覆盖红/橙/黄/绿/青/蓝/紫，排除暗槽与灰黄沙地背景）
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    vivid_mask = (hsv[:, :, 1] >= 105) & (hsv[:, :, 2] >= 115)
+
+    band_h = max(5, min(9, ph // 4))
+    best_score = (0, 0.0)
+    best_len = 0
+    best_y = 0
+    best_start = 0
+    best_end = 0
+    for y in range(0, max(1, ph - band_h + 1)):
+        band_slice = vivid_mask[y : y + band_h, :]
+        col_ratio = np.mean(band_slice, axis=0)
+        col_ok = col_ratio >= 0.55
+        # 扫描最长连续填充段（容忍 <=3px 的阶段刻度暗缝），同长度优先选条带内彩色密度最高者（紧贴血条正中）
+        cur_start = -1
+        cur_end = -1
+        gap = 0
+        runs: List[Tuple[int, int]] = []
+        for x in range(pw):
+            if bool(col_ok[x]):
+                if cur_start < 0:
+                    cur_start = x
+                cur_end = x + 1
+                gap = 0
+            elif cur_start >= 0:
+                gap += 1
+                if gap > 3:
+                    runs.append((cur_start, cur_end))
+                    cur_start = -1
+                    cur_end = -1
+                    gap = 0
+        if cur_start >= 0:
+            runs.append((cur_start, cur_end))
+        for r_start, r_end in runs:
+            span = r_end - r_start
+            if span < max(16, best_len - 4):
+                continue
+            density = float(np.mean(band_slice[:, r_start:r_end]))
+            # 按长度为主、条带内纯净彩色密度为次评分（同长血条自动对准正中，杜绝贴边带入背景像素）
+            cand_score = (span // 4, round(density, 4), span)
+            if cand_score > best_score:
+                best_score = cand_score
+                best_len = span
+                best_y = y
+                best_start = r_start
+                best_end = r_end
+
+    min_run = max(36, int(fw * 0.035))
+    if best_len < min_run:
+        return None
+
+    # 步骤 3：若搜索框包含了左侧高出细血条的绿皮僵尸头图标，将 bar_x1 精准右移越过图标列，避免空血时误留绿色像素
+    adj_start = best_start
+    max_skull_skip = min(36, best_len // 4)
+    col_total_vivid = np.sum(vivid_mask, axis=0)
+    for offset in range(max_skull_skip):
+        cx_i = best_start + offset
+        if cx_i >= best_end - 12:
+            break
+        if int(col_total_vivid[cx_i]) > band_h + 6:
+            adj_start = cx_i + 1
+        else:
+            break
+    if best_end - adj_start < 24:
+        adj_start = best_start
+
+    # 步骤 3.5：在选定横向血条列范围内，精确收缩纵向边界至高纯度彩色血柱行（剔除上下金属框与背景行）
+    row_lo = max(0, best_y - 3)
+    row_hi = min(ph, best_y + band_h + 3)
+    tight_rows = [
+        ry
+        for ry in range(row_lo, row_hi)
+        if float(np.mean(vivid_mask[ry, adj_start:best_end])) >= 0.70
+    ]
+    if len(tight_rows) >= 4:
+        bar_y1 = search_roi.y1 + tight_rows[0]
+        bar_y2 = search_roi.y1 + tight_rows[-1] + 1
+    else:
+        bar_y1 = search_roi.y1 + best_y
+        bar_y2 = min(fh, bar_y1 + band_h)
+
+    bar_x1 = search_roi.x1 + adj_start
+    detected_x2 = search_roi.x1 + best_end
+    if boss_hit_rect is not None and boss_hit_rect.width >= wide_tpl_threshold:
+        bar_x2 = min(search_roi.x2, max(detected_x2, boss_hit_rect.x2 - 4))
+    else:
+        bar_x2 = min(search_roi.x2, max(detected_x2, bar_x1 + max(best_len, int(fw * 0.22))))
+    if bar_x2 - bar_x1 < 24 or bar_y2 - bar_y1 < 4:
+        return None
+
+    bar_rect = Rect(x1=bar_x1, y1=bar_y1, x2=bar_x2, y2=bar_y2)
+
+    # 步骤 4：构建左侧静态骷髅/端帽锚点框（用于识别 Boss 击杀后整个血条 HUD 整体消失）
+    if boss_hit_rect is not None and boss_hit_rect.width < wide_tpl_threshold:
+        anchor_rect = boss_hit_rect
+    else:
+        anchor_w = max(28, int(fh * 0.052))
+        anchor_h = max(26, int(fh * 0.052))
+        bar_cy = (bar_y1 + bar_y2) // 2
+        ax1 = max(0, bar_x1 - anchor_w + 4)
+        ay1 = max(0, bar_cy - anchor_h // 2)
+        ax2 = min(fw, max(ax1 + 16, bar_x1 + 4))
+        ay2 = min(fh, max(ay1 + 16, bar_cy + anchor_h // 2))
+        anchor_rect = Rect(x1=ax1, y1=ay1, x2=ax2, y2=ay2)
+
+    return bar_rect, anchor_rect
+
+
+def measure_boss_hp_bar(
+    frame: np.ndarray,
+    bar_rect: Optional[Rect],
+) -> Optional[Dict[str, float]]:
+    """测量已锁定 Boss 血条框内的实时剩余血量指标（fill_ratio / head_fill_ratio / dark_ratio）。
+
+    - fill_ratio: 整条血条中仍为高饱和高亮彩色血柱的列占比（0~1）；
+    - head_fill_ratio: 血条最左端约 14% 核心区（血量从右向左扣减的最后残留区）的彩色列占比（0~1）；
+    - dark_ratio: 血条内处于深色空槽（V<=110）的像素占比（用于区分真正空血槽与单帧受击白闪）。
+    """
+    if frame is None or frame.size == 0 or bar_rect is None:
+        return None
+    patch = crop_rect(frame, bar_rect)
+    ph, pw = patch.shape[:2]
+    if ph < 3 or pw < 16:
+        return None
+
+    hsv = cv2.cvtColor(patch, cv2.COLOR_BGR2HSV)
+    vivid_mask = (hsv[:, :, 1] >= 105) & (hsv[:, :, 2] >= 115)
+    col_vivid = np.mean(vivid_mask, axis=0) >= 0.45
+
+    fill_ratio = float(np.mean(col_vivid))
+    head_w = max(10, min(pw, max(12, pw // 7)))
+    head_fill_ratio = float(np.mean(col_vivid[:head_w]))
+    dark_ratio = float(np.mean(hsv[:, :, 2] <= 110))
+    return {
+        "fill_ratio": round(fill_ratio, 4),
+        "head_fill_ratio": round(head_fill_ratio, 4),
+        "dark_ratio": round(dark_ratio, 4),
+    }
+
+
 def compute_frame_diff_score(frame_a: np.ndarray, frame_b: np.ndarray) -> float:
     """计算两帧画面的归一化平均绝对差异（0~255），用于检测战斗画面是否卡死。"""
     if frame_a is None or frame_b is None or frame_a.shape != frame_b.shape:
