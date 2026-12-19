@@ -1114,14 +1114,19 @@ class LineupManager:
             detail_ratio = compute_patch_detail_ratio(cur_patch, ref_patch)
 
             if require_low_detail:
-                # 结合中心边缘纹理能量比过滤开火/紫瓷砖/大招光效导致的单纯色彩掉分，真正被啃空才会低纹理
-                # 同步纳入纤细/小体型植物（如卡槽#6 暗影豌豆等沙地占比高植物）被吃空/炸空判据
+                # 结合中心边缘纹理能量比过滤开火/紫瓷砖/大招光效导致的单纯色彩掉分（活植物 det 通常 >=0.60~1.58）
+                # 1) 裸空/紫瓷砖空位判据（不强制 empty_sim>=0.78，覆盖底层有紫瓷砖/焦土时 emp 仅 0.52~0.75 但 det 骤降至 <=0.40 的真吃空）
+                flat_bare_empty = (
+                    baseline_sim < 0.85
+                    and detail_ratio <= min(max(0.28, empty_detail_max - 0.10), 0.40)
+                )
+                # 2) 纤细/小体型植物（如暗影豌豆等沙地占比高植物）被吃空/炸空判据（与 _is_patch_missing 保持一致）
                 slender_or_bare_empty = (
-                    baseline_sim < 0.88
-                    and detail_ratio <= min(empty_detail_max, 0.42)
+                    baseline_sim < 0.90
+                    and detail_ratio <= min(empty_detail_max, 0.50)
                     and (
                         not self._empty_patches
-                        or (empty_sim >= max(empty_th, 0.78) and empty_sim >= baseline_sim + 0.04)
+                        or (empty_sim >= max(empty_th, 0.78) and empty_sim >= baseline_sim - 0.04)
                     )
                 )
                 is_damaged = (
@@ -1132,6 +1137,7 @@ class LineupManager:
                         and baseline_sim < dmg_th + 0.14
                         and detail_ratio <= empty_detail_max + 0.12
                     )
+                    or flat_bare_empty
                     or slender_or_bare_empty
                 )
             else:

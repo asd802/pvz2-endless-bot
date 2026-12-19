@@ -1564,7 +1564,7 @@ class EndlessControlCenterApp:
         watch_hdr.pack(fill="x", pady=(6, 1))
         tk.Label(
             watch_hdr,
-            text="按行存活少于几棵即重开（0=不监控；如填3=该行只剩0~2棵重开，自动按该行实际植物数封顶）:",
+            text="按行存活少于几棵即重开（各行之间为【或】关系：任意一行不足即重开；0=不监控，上限按该行实际植物数封顶）:",
             bg="#222831",
             fg="#90CAF9",
             font=("Microsoft YaHei UI", 8, "bold"),
@@ -3150,7 +3150,8 @@ class EndlessControlCenterApp:
                 restore_on_other_level=restore_on,
                 restore_slot=restore_slot,
                 restore_boss_feed=restore_boss_feed,
-                swapped_active=(prev_task.swapped_active if prev_task is not None else False),
+                # 用户在界面重新设定/修改换植物规则时重置为待执行态，避免继承上次 Boss 失败残留的 swapped_active=True
+                swapped_active=False,
                 min_level=min_level,
             )
         self.world_cfg.cell_swaps = sorted(existing.values(), key=lambda t: (t.col, t.row, t.trigger))
