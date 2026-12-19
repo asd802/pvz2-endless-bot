@@ -1114,7 +1114,7 @@ class LineupManager:
             detail_ratio = compute_patch_detail_ratio(cur_patch, ref_patch)
 
             if require_low_detail:
-                # 结合中心边缘纹理能量比过滤开火/紫瓷砖/大招光效导致的单纯色彩掉分（活植物 det 通常 >=0.60~1.58）
+                # 结合中心边缘纹理能量比过滤开火/紫瓷砖/大招光效导致的单纯色彩掉分（活植物实测 sim>=0.46 且 det>=0.60~1.58）
                 # 1) 裸空/紫瓷砖空位判据（不强制 empty_sim>=0.78，覆盖底层有紫瓷砖/焦土时 emp 仅 0.52~0.75 但 det 骤降至 <=0.40 的真吃空）
                 flat_bare_empty = (
                     baseline_sim < 0.85
@@ -1129,6 +1129,8 @@ class LineupManager:
                         or (empty_sim >= max(empty_th, 0.78) and empty_sim >= baseline_sim - 0.04)
                     )
                 )
+                # 3) 墓碑/僵王机器地雷/弹坑等高纹理异物覆盖判据：植物已彻底消失被异物顶替，sim 极低(<0.38)但石块/金属边缘 det 高
+                foreign_obstacle = baseline_sim < min(max(0.22, dmg_th - 0.08), 0.38)
                 is_damaged = (
                     (baseline_sim < dmg_th and detail_ratio <= empty_detail_max + 0.08)
                     or (
@@ -1139,6 +1141,7 @@ class LineupManager:
                     )
                     or flat_bare_empty
                     or slender_or_bare_empty
+                    or foreign_obstacle
                 )
             else:
                 is_damaged = baseline_sim < dmg_th or (

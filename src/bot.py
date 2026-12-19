@@ -170,6 +170,8 @@ class EndlessBot:
         self._level_fail_streak: int = 0
         # 战斗中各监控行连续“存活植物数不足”命中帧数计数: 行号(1~5) -> 连续命中帧数
         self._battle_row_damage_hits: Dict[int, int] = {}
+        # 监控行已有部分受损但尚未跌破阈值时的节流诊断日志时间戳（便于排查墓碑/紫瓷砖边界值）
+        self._last_row_watch_diag_at: float = 0.0
         # 战斗中各行小推车连续低于阈值的命中次数映射: row -> 连续命中数（防单帧横幅/阳光/特效误判）
         self._battle_mower_miss_hits: Dict[int, int] = {}
         # 标记本关小推车基线是否已在开局画面稳定后锁定
@@ -266,6 +268,7 @@ class EndlessBot:
         self._battle_initial_mowers = None
         self._mowers_baseline_locked = False
         self._battle_row_damage_hits.clear()
+        self._last_row_watch_diag_at = 0.0
         self._battle_mower_miss_hits.clear()
         self._pending_replant_cells.clear()
         self._battle_replanted_count = 0
@@ -3330,10 +3333,10 @@ class EndlessBot:
         max_retries = max(1, int(self.safety_cfg.get("max_consecutive_level_retries", 5)))
         allow_restart = bool(self.safety_cfg.get("restart_on_defeat", True))
 
-        # 步骤 1：若允许失败自动重开且当前未见付费字样，最多轮询 6.5 秒等待“僵尸们吃掉了你的脑子”动画结束弹出结算按钮
+        # 步骤 1：若允许失败自动重开且当前未见付费字样，最多轮询 8.5 秒等待“僵尸们吃掉了你的脑子”动画结束弹出结算按钮
         free_retry_pt: Optional[Tuple[int, int, str]] = None
         if allow_restart and not has_pay_danger:
-            wait_deadline = time.time() + 6.5
+            wait_deadline = time.time() + 8.5
             probe_round = 0
             while True:
                 probe_round += 1
@@ -3351,7 +3354,7 @@ class EndlessBot:
                     break
                 if probe_round == 1:
                     logger.info(
-                        "第 %d 关检测到失败界面（当前文字: %s），等待吃脑子动画结束弹出重开按钮（最多 6.5s）...",
+                        "第 %d 关检测到失败界面（当前文字: %s），等待吃脑子动画结束弹出重开按钮（最多 8.5s）...",
                         self.current_level,
                         joined[:60] or "无",
                     )
@@ -3480,16 +3483,24 @@ class EndlessBot:
                 feed_cells = [(r + 1, c + 1) for r, c in snap.get_normal_feed_cells(use_boss_fallback=use_boss_norm)]
             normal_feed_on = bool(self.normal_feed_cfg.get("enabled", False))
             normal_ranges = self._parse_normal_feed_ranges() if normal_feed_on else []
-            init_swaps, _ = (
+            init_swaps, init_deferred = (
                 self._get_cell_swap_work_items(emit_warnings=False)
                 if (self.world_cfg is not None and self.world_cfg.cell_swaps and self._cell_swaps_done_for_level != self.current_level)
                 else ([], [])
             )
-            swap_preview = (
-                [f"({t.row + 1}行{t.col + 1}列:{'复' if m == 'restore' else '换'}#{ds if ds > 0 else '空'})" for m, t, ds in init_swaps]
-                if init_swaps
-                else []
-            )
+            if init_swaps:
+                swap_preview_str = str(
+                    [f"({t.row + 1}行{t.col + 1}列:{'复' if m == 'restore' else '换'}#{ds if ds > 0 else '空'})" for m, t, ds in init_swaps]
+                )
+            elif self.world_cfg is not None and self.world_cfg.cell_swaps:
+                # 若配置了换植物规则但本关待执行为空，直接打印原因摘要，方便排查起效关/停用/时机/残留状态
+                total_r = len(self.world_cfg.cell_swaps)
+                off_cnt = sum(1 for t in self.world_cfg.cell_swaps if not t.enabled)
+                def_cnt = len(init_deferred)
+                act_cnt = sum(1 for t in self.world_cfg.cell_swaps if t.enabled and t.swapped_active)
+                swap_preview_str = f"无(共{total_r}条规则未触发:停用={off_cnt},未达起效关={def_cnt},已标Boss态={act_cnt})"
+            else:
+                swap_preview_str = "无"
             logger.info(
                 "第 %d 关 (%s) 进入战斗 | Boss喂豆=%s | 普通关进度喂豆=%s%s | 生效喂豆格=%s | 待换植物=%s | 豆槽数=%d | 能量花补豆=%s(槽=%s)",
                 self.current_level,
@@ -3498,7 +3509,7 @@ class EndlessBot:
                 normal_feed_on,
                 f"{normal_ranges}" if normal_feed_on else "",
                 feed_cells,
-                swap_preview or "无",
+                swap_preview_str,
                 len(self.profile.plant_food_rects),
                 bool(self.boss_cfg.get("enable_power_lily", True)),
                 self._get_power_lily_slots(),
@@ -3779,14 +3790,15 @@ class EndlessBot:
                 )
 
         # 安全防线 2.2：按行（第 1~5 行）统计存活植物数（各行之间为【或】关系：任意一行存活数 < 设定最少棵数，连续命中 N 帧即触发局内重开）
-        # 支持每行独立设置最少存活棵数（如 1~5 行均填 3 表示任意一行只剩 0~2 棵即重开）与可选“仅Boss关生效”
+        # 无论是否开启开局补阵，都必须等 speed_ready 且离开开局镜头平移期（>=min(start_replant_delay, 3.5s)）再检测，杜绝 0 秒镜头偏移误判
         watch_min_map = self._get_watch_row_min_alive()
         watch_boss_only = bool(self.safety_cfg.get("watch_damage_boss_only", False))
         watch_scope_ok = self.is_boss_level or (not watch_boss_only)
         confirm_needed = max(1, int(self.safety_cfg.get("damage_confirm_frames", 2)))
+        min_watch_elapsed = min(start_replant_delay, 3.5)
         boss_watch_delay = min(start_replant_delay, 4.0) + 1.5
-        damage_watch_ready = start_scan_done or (
-            self.is_boss_level and speed_ready and (now - self._battle_started_at >= boss_watch_delay)
+        damage_watch_ready = speed_ready and (now - self._battle_started_at >= min_watch_elapsed) and (
+            start_scan_done or (self.is_boss_level and (now - self._battle_started_at >= boss_watch_delay))
         )
         if damage_watch_ready and watch_scope_ok and watch_min_map:
             watch_rows_1b = sorted(watch_min_map.keys())
@@ -3807,6 +3819,7 @@ class EndlessBot:
                 damaged_by_row.setdefault(m.row + 1, []).append(m)
 
             breached_rows: Dict[int, Tuple[int, int, int, List[MissingCell]]] = {}
+            partial_diag_parts: List[str] = []
             for row_1b, req_min in sorted(watch_min_map.items()):
                 row_total = row_totals.get(row_1b, 0)
                 if row_total <= 0:
@@ -3817,6 +3830,13 @@ class EndlessBot:
                 alive_now = max(0, row_total - len(row_dmg))
                 if alive_now < eff_min:
                     breached_rows[row_1b] = (alive_now, row_total, eff_min, row_dmg)
+                elif row_dmg:
+                    dmg_s = ",".join(f"{m.row + 1}行{m.col + 1}列" for m in row_dmg)
+                    partial_diag_parts.append(f"{row_1b}行存活{alive_now}/{row_total}(<{eff_min}重开,已损:{dmg_s})")
+
+            if partial_diag_parts and (not breached_rows) and (now - self._last_row_watch_diag_at >= 8.0):
+                self._last_row_watch_diag_at = now
+                logger.info("按行监控状态（任一行达标即重开）: %s", " | ".join(partial_diag_parts))
 
             # 清理本帧已恢复达标的行计数，按行累计连续不足帧数
             for prev_row in list(self._battle_row_damage_hits.keys()):
