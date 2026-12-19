@@ -1,4 +1,4 @@
-"""主线指定困难关循环刷满「本周盆栽：10/10」独立主入口（脚本 2）。
+"""主线指定困难关循环刷「本周盆栽」（默认上限 15，支持自定义上限与目标数量）独立主入口（脚本 2）。
 
 复用同一项目的 ADB、设备 Profile 校准、飞书纯文本通知与 10 分钟预期画面看门狗。
 """
@@ -22,15 +22,17 @@ from src.feishu import FeishuNotifier
 from src.zen_farm_bot import (
     ZenFarmBot,
     load_zen_farm_plan,
+    prompt_zen_pot_goal,
     run_zen_plan_wizard,
     run_zen_template_wizard,
+    save_zen_farm_plan,
 )
 from tools.calibrate import run_layout_calibration
 
 
 def parse_args() -> argparse.Namespace:
     """解析脚本 2 命令行参数。"""
-    parser = argparse.ArgumentParser(description="PVZ2 主线指定困难关循环刷满【本周盆栽：10/10】脚本")
+    parser = argparse.ArgumentParser(description="PVZ2 主线指定困难关循环刷【本周盆栽】（默认上限 15，可自定义上限与目标）")
     parser.add_argument("--config", default="config.yaml", help="配置文件路径（默认 config.yaml）")
     parser.add_argument("--profile", default="", help="指定设备 Profile 名称（独立存于 profiles/<名称>/main_world/）")
     parser.add_argument("--serial", default="", help="覆盖 ADB 设备序列号或 ip:port")
@@ -43,6 +45,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--setup-layout", action="store_true", help="校准主世界专用的 5x9 网格、卡槽与能量豆槽")
     parser.add_argument("--setup-plan", action="store_true", help="打开目标关卡点位与 5x9 种植队列编排向导")
     parser.add_argument("--setup-templates", action="store_true", help="打开主世界刷盆栽专用界面模板截取工具")
+    parser.add_argument("--pot-max", type=int, default=0, help="直接指定本周盆栽上限（如 15；0 表示读取配置/交互确认）")
+    parser.add_argument("--pot-target", type=int, default=0, help="直接指定要求达到多少个盆栽停机（如 12；0 表示读取配置/交互确认）")
+    parser.add_argument("--no-prompt-pot", action="store_true", help="跳过启动时的盆栽上限/目标确认，直接按已保存配置运行")
     return parser.parse_args()
 
 
@@ -92,11 +97,39 @@ def main() -> None:
             run_zen_plan_wizard(adb, profile, root_dir)
             return
 
-        # 模式 3：正式启动循环刷盆栽
-        plan = load_zen_farm_plan(profile.name, root_dir)
+        # 模式 3：正式启动循环刷盆栽（支持启动时自由填写本周盆栽上限与要求达成的目标数，并自动保存记住）
+        zen_cfg = app_cfg.get("zen_farm", {})
+        cfg_pot_max = max(1, int(zen_cfg.get("pot_max_limit", 15) or 15))
+        cfg_pot_tgt = int(zen_cfg.get("pot_target_count", 0) or 0)
+        plan = load_zen_farm_plan(
+            profile.name,
+            root_dir,
+            default_max_limit=cfg_pot_max,
+            default_target_count=cfg_pot_tgt,
+        )
+        just_created_plan = False
         if plan is None:
             print("\n未检测到已保存的主线刷盆栽方案，先进入向导配置目标关卡与阵容...")
             plan = run_zen_plan_wizard(adb, profile, root_dir)
+            just_created_plan = True
+
+        # 解析最终生效的盆栽上限与目标达成数：命令行参数优先 -> 否则启动交互确认（直接回车沿用上次配置）
+        old_max, old_tgt = plan.pot_max_limit, plan.pot_target_count
+        if args.pot_max > 0 or args.pot_target > 0:
+            if args.pot_max > 0:
+                plan.pot_max_limit = max(1, int(args.pot_max))
+            if args.pot_target > 0:
+                plan.pot_target_count = max(1, min(plan.pot_max_limit, int(args.pot_target)))
+            else:
+                plan.pot_target_count = min(plan.pot_max_limit, plan.pot_target_count)
+        elif (not just_created_plan) and (not args.no_prompt_pot):
+            plan.pot_max_limit, plan.pot_target_count = prompt_zen_pot_goal(
+                default_max=plan.pot_max_limit,
+                default_target=plan.pot_target_count,
+            )
+
+        if (plan.pot_max_limit != old_max) or (plan.pot_target_count != old_tgt):
+            save_zen_farm_plan(plan, root_dir)
 
         feishu_cfg = app_cfg.get("feishu", {})
         notifier = FeishuNotifier(

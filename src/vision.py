@@ -1028,8 +1028,14 @@ def find_ocr_button(
     return candidates[0][5]
 
 
-def read_weekly_pot_progress(frame: np.ndarray) -> Tuple[Optional[Tuple[int, int]], List[str]]:
-    """通过本地 OCR 直接读取结算弹窗里的「本周盆栽：X/10」进度，无需提前截取 10/10 模板。
+def read_weekly_pot_progress(
+    frame: np.ndarray,
+    expected_total: int = 15,
+) -> Tuple[Optional[Tuple[int, int]], List[str]]:
+    """通过本地 OCR 直接读取结算弹窗里的「本周盆栽：X/上限」进度（默认上限 15，支持任意自定义上限）。
+
+    参数：
+    - expected_total: 用户配置的本周盆栽上限（如 15/20），用于在“盆栽”文字识别偏差时精准锁定分母。
 
     返回 ((当前数, 总数) 或 None, 识别到的全部文本行列表)。
     """
@@ -1061,20 +1067,34 @@ def read_weekly_pot_progress(frame: np.ndarray) -> Tuple[Optional[Tuple[int, int
     if not texts:
         return None, []
 
-    # 统一全角标点并拼接，防止「本周盆栽：」与「1/10」被切分成两个相邻文本框
+    # 统一全角标点并拼接，防止「本周盆栽：」与「12/15」被切分成两个相邻文本框
     normalized = " ".join(texts).replace("：", ":").replace("／", "/")
+    exp_tot = max(1, int(expected_total))
 
-    # 优先匹配明确带有“盆”关键字的分数（如 本周盆栽:1/10、盆裁 10/10）
-    match = re.search(r"盆[^\d]{0,6}(\d+)\s*/\s*(\d+)", normalized)
-    if match:
+    # 步骤 1：优先匹配明确带有“盆/栽”关键字的分数（如 本周盆栽:12/15、盆裁 15/15）
+    kw_candidates: List[Tuple[int, int]] = []
+    for match in re.finditer(r"[盆栽][^\d]{0,8}(\d+)\s*/\s*(\d+)", normalized):
         cur, total = int(match.group(1)), int(match.group(2))
         if total > 0 and 0 <= cur <= total:
-            return (cur, total), texts
+            kw_candidates.append((cur, total))
+    if kw_candidates:
+        for cur, total in kw_candidates:
+            if total == exp_tot:
+                return (cur, total), texts
+        return kw_candidates[0], texts
 
-    # 兜底匹配：结算页通常只有「水晶 X/20000」与「盆栽 X/10」两个分数，按分母=10 精准提取盆栽进度
+    # 步骤 2：兜底按配置上限精准匹配分母（如 15），避开结算页「水晶 X/20000」等大额分数干扰
+    all_fracs: List[Tuple[int, int]] = []
     for m in re.finditer(r"(\d+)\s*/\s*(\d+)", normalized):
         cur, total = int(m.group(1)), int(m.group(2))
-        if total == 10 and 0 <= cur <= total:
+        if total > 0 and 0 <= cur <= total:
+            all_fracs.append((cur, total))
+            if total == exp_tot:
+                return (cur, total), texts
+
+    # 步骤 3：若游戏临时调整上限导致与配置分母不一致，次优匹配合理小分母区间 (5~100)
+    for cur, total in all_fracs:
+        if 5 <= total <= 100:
             return (cur, total), texts
 
     return None, texts

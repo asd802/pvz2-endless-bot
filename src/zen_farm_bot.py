@@ -1,11 +1,11 @@
-"""主线指定困难关循环刷满「本周盆栽：10/10」自动化脚本核心模块（脚本 2）。
+"""主线指定困难关循环刷「本周盆栽」（默认上限 15，支持自定义上限与目标达成数）自动化脚本核心模块（脚本 2）。
 
 核心能力：
 1. 指定世界大地图上的某一主线关卡，自动切【困难模式】进入，重复挑战；
 2. 同一套 5x9 有序种植队列自动适配两种主线关：
    - 开局给阳光直接布阵关（出现“开始战斗”按钮）：一次性铺满阵容再开打；
    - 普通主线关（直接进战斗）：自动收阳光 + 按顺序等卡槽就绪逐棵种植（支持消耗卡循环放）；
-3. 过关成功结算页只按「本周盆栽：10/10」（templates/zen_pot_full.png）精准停机并发飞书纯文本通知；
+3. 过关成功结算页通过本地 OCR 实时识别「本周盆栽：当前/上限」，达到用户设定的目标数量（默认 15/15）精准停机并发飞书纯文本通知；
 4. 闯关失败界面视为正常流程，自动点击重新开始继续刷；
 5. 极简防卡死：10 分钟内检测到任一预期流转画面即继续，超过 10 分钟未检测到则保存现场截图并发飞书告警。
 """
@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -59,7 +60,7 @@ ZEN_FARM_TEMPLATES: List[Tuple[str, str]] = [
     ("btn_defeat_retry", "闯关失败界面里的【重新开始/再试一次】按钮（推荐，失败按正常重开）"),
     ("btn_defeat_back", "闯关失败界面里的【返回地图/继续】按钮（备用，无重开按钮时使用）"),
     ("defeat_banner", "闯关失败界面标志（辅助识别失败页）"),
-    ("zen_pot_full", "（可选备用）整行【本周盆栽：10/10】模板；已内置本地 OCR 直接识字，无需提前截取 10/10！"),
+    ("zen_pot_full", "（可选备用）整行【本周盆栽：满额】模板；已内置本地 OCR 直接识字并支持自定义上限/目标，无需提前截取！"),
 ]
 
 
@@ -133,9 +134,15 @@ class ZenFarmPlan:
     plant_steps: List[PlantStep] = field(default_factory=list)
     # 战斗中可选自动喂能量豆的目标格坐标列表 (row, col)
     feed_cells: List[Tuple[int, int]] = field(default_factory=list)
+    # 本周盆栽上限（分母，默认 15；可随时按游戏调整自由修改）
+    pot_max_limit: int = 15
+    # 要求达到多少个盆栽后自动停机（1~pot_max_limit，默认 15 即刷满上限）
+    pot_target_count: int = 15
 
     def to_dict(self) -> Dict[str, Any]:
         """序列化为可写入 zen_farm_plan.json 的字典。"""
+        max_lim = max(1, int(self.pot_max_limit))
+        tgt = max(1, min(max_lim, int(self.pot_target_count)))
         return {
             "profile_name": self.profile_name,
             "level_name": self.level_name,
@@ -147,14 +154,35 @@ class ZenFarmPlan:
             "defeat_retry_point": self.defeat_retry_point.to_dict() if self.defeat_retry_point else None,
             "plant_steps": [s.to_dict() for s in self.plant_steps],
             "feed_cells": [[int(r), int(c)] for r, c in self.feed_cells],
+            "pot_max_limit": max_lim,
+            "pot_target_count": tgt,
         }
 
     @classmethod
-    def from_dict(cls, data: Dict[str, Any]) -> "ZenFarmPlan":
-        """从 JSON 字典反序列化 ZenFarmPlan。"""
+    def from_dict(
+        cls,
+        data: Dict[str, Any],
+        default_max_limit: int = 15,
+        default_target_count: int = 0,
+    ) -> "ZenFarmPlan":
+        """从 JSON 字典反序列化 ZenFarmPlan（兼容旧版不含盆栽上限/目标字段的配置，默认升级为 15/15）。"""
         def _pt(key: str) -> Optional[Point]:
             val = data.get(key)
             return Point.from_dict(val) if val else None
+
+        raw_max = data.get("pot_max_limit", default_max_limit)
+        try:
+            max_lim = max(1, int(raw_max))
+        except (TypeError, ValueError):
+            max_lim = max(1, int(default_max_limit))
+
+        fallback_tgt = max_lim if int(default_target_count) <= 0 else min(max_lim, int(default_target_count))
+        raw_tgt = data.get("pot_target_count", fallback_tgt)
+        try:
+            tgt_val = int(raw_tgt)
+            tgt = max_lim if tgt_val <= 0 else max(1, min(max_lim, tgt_val))
+        except (TypeError, ValueError):
+            tgt = fallback_tgt
 
         return cls(
             profile_name=str(data["profile_name"]),
@@ -167,32 +195,99 @@ class ZenFarmPlan:
             defeat_retry_point=_pt("defeat_retry_point"),
             plant_steps=[PlantStep.from_dict(x) for x in data.get("plant_steps", [])],
             feed_cells=[(int(p[0]), int(p[1])) for p in data.get("feed_cells", [])],
+            pot_max_limit=max_lim,
+            pot_target_count=tgt,
         )
 
 
-def load_zen_farm_plan(profile_name: str, root_dir: Optional[Path] = None) -> Optional[ZenFarmPlan]:
+def prompt_zen_pot_goal(default_max: int = 15, default_target: int = 15) -> Tuple[int, int]:
+    """交互式询问用户设置【本周盆栽上限】与【要求刷到多少个停机】，回车沿用当前值。"""
+    cur_max = max(1, int(default_max))
+    cur_tgt = cur_max if int(default_target) <= 0 else max(1, min(cur_max, int(default_target)))
+    print(f"\n当前本周盆栽设置：上限 = {cur_max}，要求达到 = {cur_tgt}（刷到 {cur_tgt}/{cur_max} 自动停机）")
+
+    # 步骤 1：询问本周盆栽上限（分母，如 15/20）
+    while True:
+        raw_max = input(f"请输入【本周盆栽上限】（正整数，直接回车保持 {cur_max}）: ").strip()
+        if not raw_max:
+            new_max = cur_max
+            break
+        if raw_max.isdigit() and int(raw_max) >= 1:
+            new_max = int(raw_max)
+            break
+        print("输入无效，请输入大于 0 的整数（例如 15）。")
+
+    # 若原目标原本等于原上限（刷满模式），改了上限后默认目标自动同步为新上限，减少重复输入
+    suggested_tgt = new_max if (cur_tgt == cur_max) else min(new_max, cur_tgt)
+
+    # 步骤 2：询问要求达到多少个盆栽后停机（1~new_max）
+    while True:
+        raw_tgt = input(
+            f"请输入【要求达到多少个盆栽停机】（1~{new_max}，直接回车保持 {suggested_tgt}）: "
+        ).strip()
+        if not raw_tgt:
+            new_tgt = suggested_tgt
+            break
+        if raw_tgt.isdigit() and 1 <= int(raw_tgt) <= new_max:
+            new_tgt = int(raw_tgt)
+            break
+        print(f"输入无效，请输入 1 ~ {new_max} 之间的整数。")
+
+    print(f"已确认本次目标：本周盆栽上限 = {new_max}，达到 {new_tgt}/{new_max} 自动停机！")
+    return new_max, new_tgt
+
+
+def load_zen_farm_plan(
+    profile_name: str,
+    root_dir: Optional[Path] = None,
+    default_max_limit: int = 15,
+    default_target_count: int = 0,
+) -> Optional[ZenFarmPlan]:
     """加载已保存的主世界刷盆栽方案（独立位于 profiles/<name>/main_world/），不存在返回 None。"""
     plan_file = get_profile_dir(profile_name, scope="main_world", root=root_dir) / "zen_farm_plan.json"
     if not plan_file.exists():
         return None
     with plan_file.open("r", encoding="utf-8") as f:
         data = json.load(f)
-    plan = ZenFarmPlan.from_dict(data)
+    plan = ZenFarmPlan.from_dict(
+        data,
+        default_max_limit=default_max_limit,
+        default_target_count=default_target_count,
+    )
     logger.info(
-        "已加载主世界刷盆栽方案: %s (关卡=%s, 种植步数=%d)",
+        "已加载主世界刷盆栽方案: %s (关卡=%s, 种植步数=%d, 盆栽目标=%d/%d)",
         plan_file,
         plan.level_name,
         len(plan.plant_steps),
+        plan.pot_target_count,
+        plan.pot_max_limit,
     )
     return plan
 
 
 def save_zen_farm_plan(plan: ZenFarmPlan, root_dir: Optional[Path] = None) -> Path:
-    """保存主世界刷盆栽方案到 profiles/<name>/main_world/zen_farm_plan.json。"""
-    plan_file = get_profile_dir(plan.profile_name, scope="main_world", root=root_dir) / "zen_farm_plan.json"
-    with plan_file.open("w", encoding="utf-8") as f:
-        json.dump(plan.to_dict(), f, ensure_ascii=False, indent=2)
-    logger.info("主世界刷盆栽方案已保存至: %s", plan_file)
+    """原子保存主世界刷盆栽方案到 profiles/<name>/main_world/zen_farm_plan.json。"""
+    plan_dir = get_profile_dir(plan.profile_name, scope="main_world", root=root_dir)
+    plan_file = plan_dir / "zen_farm_plan.json"
+    tmp_file = plan_dir / f"zen_farm_plan.{os.getpid()}.tmp"
+    try:
+        with tmp_file.open("w", encoding="utf-8") as f:
+            json.dump(plan.to_dict(), f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_file, plan_file)
+    finally:
+        if tmp_file.exists():
+            try:
+                tmp_file.unlink()
+            except OSError:
+                pass
+    logger.info(
+        "主世界刷盆栽方案已保存至: %s (盆栽目标=%d/%d)",
+        plan_file,
+        plan.pot_target_count,
+        plan.pot_max_limit,
+    )
     return plan_file
 
 
@@ -246,6 +341,12 @@ def run_zen_plan_wizard(
     level_name = input(f"目标关卡备注名（默认 {plan.level_name}，如 平安时代-第23天）: ").strip()
     if level_name:
         plan.level_name = level_name
+
+    # 步骤 0：自定义本周盆栽上限与要求达成的目标数量（默认 15 / 15）
+    plan.pot_max_limit, plan.pot_target_count = prompt_zen_pot_goal(
+        default_max=plan.pot_max_limit,
+        default_target=plan.pot_target_count,
+    )
 
     # 步骤 1：标定世界大地图目标关卡位置与弹窗里的困难/开始/选牌确认兜底点
     if input("\n是否标定【世界大地图】上的目标关卡位置？(y/N): ").strip().lower() == "y":
@@ -316,7 +417,7 @@ def run_zen_plan_wizard(
 
 
 class ZenFarmBot:
-    """主线指定困难关循环刷满「本周盆栽：10/10」自动状态机。"""
+    """主线指定困难关循环刷「本周盆栽」（支持自定义上限与目标数量）自动状态机。"""
 
     def __init__(
         self,
@@ -327,7 +428,7 @@ class ZenFarmBot:
         app_cfg: Dict[str, Any],
         root_dir: Optional[Path] = None,
     ) -> None:
-        """初始化主线刷盆栽状态机与 10 分钟预期画面看门狗。"""
+        """初始化主线刷盆栽状态机、盆栽上限/目标配置与 10 分钟预期画面看门狗。"""
         # ADB 客户端
         self.adb = adb
         # 设备坐标布局配置
@@ -344,6 +445,15 @@ class ZenFarmBot:
         self.boss_cfg: Dict[str, Any] = app_cfg.get("boss", {})
         self.safety_cfg: Dict[str, Any] = app_cfg.get("safety", {})
         self.adb_cfg: Dict[str, Any] = app_cfg.get("adb", {})
+
+        # 本次生效的本周盆栽上限（分母，默认 15）与要求达到的停机目标数量（1~上限）
+        cfg_max = int(self.zen_cfg.get("pot_max_limit", 15) or 15)
+        cfg_tgt = int(self.zen_cfg.get("pot_target_count", 0) or 0)
+        self.pot_max_limit: int = max(1, int(plan.pot_max_limit or cfg_max))
+        raw_tgt = int(plan.pot_target_count or cfg_tgt or self.pot_max_limit)
+        self.pot_target_count: int = (
+            self.pot_max_limit if raw_tgt <= 0 else max(1, min(self.pot_max_limit, raw_tgt))
+        )
 
         # 预加载主世界刷盆栽专属模板图（profiles/<配置名>/main_world/templates，不与无尽混用）
         templates_dir = get_profile_dir(profile.name, scope="main_world", root=root_dir) / "templates"
@@ -663,13 +773,13 @@ class ZenFarmBot:
         return True
 
     def _handle_stage_clear(self) -> bool:
-        """处理过关成功结算页：只按「本周盆栽：10/10」精准停机并发飞书，否则点继续刷下一把。"""
+        """处理过关成功结算页：按自定义目标数量（如 15/15 或 12/15）精准停机并发飞书，否则点继续刷下一把。"""
         now = time.time()
         if now < self._clear_dedup_until:
             time.sleep(1.0)
             return True
 
-        # 步骤 1：等待结算弹窗与底部“本周盆栽：X/10”文字完全稳定
+        # 步骤 1：等待结算弹窗与底部“本周盆栽：X/上限”文字完全稳定
         wait_sec = float(self.zen_cfg.get("settlement_wait_sec", 1.5))
         time.sleep(wait_sec)
         frame = self.adb.screencap()
@@ -678,54 +788,67 @@ class ZenFarmBot:
         self.runs_completed += 1
         self._consecutive_defeats = 0
 
-        # 步骤 2（主力方案）：直接用本地 OCR 读取「本周盆栽：X/10」，无需提前拥有 10/10 截图！
-        pot_progress, ocr_texts = read_weekly_pot_progress(frame)
+        # 步骤 2（主力方案）：用本地 OCR 读取「本周盆栽：当前/上限」，并传入设定上限精准锚定分母
+        pot_progress, ocr_texts = read_weekly_pot_progress(frame, expected_total=self.pot_max_limit)
         continue_hit = self.matcher.match_any(frame, ["btn_main_continue", "btn_continue", "btn_next_level"])
 
-        is_full = False
+        is_reached = False
         judge_desc = ""
+        reached_label = f"{self.pot_target_count}/{self.pot_max_limit}"
 
         if pot_progress is not None:
             cur_pot, total_pot = pot_progress
-            is_full = cur_pot >= total_pot
-            judge_desc = f"OCR 实时识别到「本周盆栽：{cur_pot}/{total_pot}」"
+            # 达到用户要求的目标数量，或已达到游戏实际显示的本周上限均视为达标停机（防止游戏上限缩小时死循环）
+            is_reached = (cur_pot >= self.pot_target_count) or (total_pot > 0 and cur_pot >= total_pot)
+            reached_label = f"{cur_pot}/{total_pot}"
+            judge_desc = (
+                f"OCR 实时识别到「本周盆栽：{cur_pot}/{total_pot}」"
+                f"（目标要求 >={self.pot_target_count}，配置上限 {self.pot_max_limit}）"
+            )
             logger.info(
-                "第 %d 局 [%s] 过关结算 [OCR]：本周盆栽进度 = %d/%d（已满=%s）| 识别文本=%s",
+                "第 %d 局 [%s] 过关结算 [OCR]：本周盆栽进度 = %d/%d（目标 >=%d / 上限 %d，已达标=%s）| 识别文本=%s",
                 self.runs_completed,
                 self.plan.level_name,
                 cur_pot,
                 total_pot,
-                is_full,
+                self.pot_target_count,
+                self.pot_max_limit,
+                is_reached,
                 ocr_texts,
             )
         else:
-            # 兜底方案：仅当 OCR 未安装或未读出分数时，才回退使用可选模板 zen_pot_full.png
+            # 兜底方案：仅当 OCR 未读出分数且目标为刷满上限时，才回退使用可选模板 zen_pot_full.png
             logger.warning("结算画面 OCR 未读出本周盆栽分数（识别文本=%s），尝试备用模板校验", ocr_texts)
-            locate_th = min(0.84, float(self.zen_cfg.get("pot_full_match_threshold", 0.90)))
-            full_hit = self.matcher.match(frame, "zen_pot_full", threshold=locate_th)
-            if full_hit is not None:
-                tpl_img = self.matcher.get_template("zen_pot_full")
-                cur_patch = crop_rect(frame, full_hit.rect)
-                if tpl_img is not None:
-                    is_full, verify_metrics = verify_white_text_exact_match(cur_patch, tpl_img)
-                    judge_desc = f"备用模板匹配到「本周盆栽：10/10」(模板分 {full_hit.score:.3f}, 校验 {verify_metrics})"
-                    logger.info(
-                        "第 %d 局 [%s] 过关结算 [备用模板]：是否已满=%s (%s)",
-                        self.runs_completed,
-                        self.plan.level_name,
-                        is_full,
-                        judge_desc,
-                    )
+            if self.pot_target_count >= self.pot_max_limit:
+                locate_th = min(0.84, float(self.zen_cfg.get("pot_full_match_threshold", 0.90)))
+                full_hit = self.matcher.match(frame, "zen_pot_full", threshold=locate_th)
+                if full_hit is not None:
+                    tpl_img = self.matcher.get_template("zen_pot_full")
+                    cur_patch = crop_rect(frame, full_hit.rect)
+                    if tpl_img is not None:
+                        is_reached, verify_metrics = verify_white_text_exact_match(cur_patch, tpl_img)
+                        judge_desc = (
+                            f"备用模板匹配到「本周盆栽：{self.pot_max_limit}/{self.pot_max_limit}」"
+                            f"(模板分 {full_hit.score:.3f}, 校验 {verify_metrics})"
+                        )
+                        logger.info(
+                            "第 %d 局 [%s] 过关结算 [备用模板]：是否已达标=%s (%s)",
+                            self.runs_completed,
+                            self.plan.level_name,
+                            is_reached,
+                            judge_desc,
+                        )
 
-        # 步骤 3：确认达到 10/10 -> 点继续、发飞书纯文本完成通知、自动停机
-        if is_full:
+        # 步骤 3：确认已达到目标盆栽数 -> 点继续、发飞书纯文本完成通知、自动停机
+        if is_reached:
             self._completed_goal = True
             if continue_hit is not None:
                 self.adb.tap(continue_hit.cx, continue_hit.cy)
             self.notifier.send_text(
-                title="恭喜！本周禅境花园盆栽已打满 10/10",
+                title=f"恭喜！本周禅境花园盆栽已达标 {reached_label}（目标 {self.pot_target_count}/{self.pot_max_limit}）",
                 content=(
                     f"目标关卡: {self.plan.level_name}（困难模式）\n"
+                    f"设定目标: 上限 {self.pot_max_limit}，要求达到 {self.pot_target_count}\n"
                     f"命中判定: {judge_desc}\n"
                     f"本次共过关: {self.runs_completed} 局 | 失败重开: {self.defeat_count} 次\n"
                     f"本次总耗时: {self._format_elapsed()}\n"
@@ -737,7 +860,7 @@ class ZenFarmBot:
             )
             return False
 
-        # 步骤 4：尚未满 10/10 -> 点【继续】退回世界大地图开始下一把
+        # 步骤 4：尚未达到目标 -> 点【继续】退回世界大地图开始下一把
         if continue_hit is not None:
             self.adb.tap(continue_hit.cx, continue_hit.cy)
         elif self.plan.continue_point is not None:
@@ -748,11 +871,12 @@ class ZenFarmBot:
         return True
 
     def run_forever(self) -> None:
-        """启动主线困难关循环刷满「本周盆栽：10/10」主循环。"""
+        """启动主线困难关循环刷「本周盆栽」（按自定义上限与目标达成数自动停机）主循环。"""
         poll_interval = float(self.bot_cfg.get("poll_interval_sec", 1.8))
         watchdog_sec = float(self.zen_cfg.get("expected_screen_timeout_sec", 600))
         self._session_started_at = time.time()
         self._last_expected_screen_at = self._session_started_at
+        goal_desc = f"{self.pot_target_count}/{self.pot_max_limit}"
 
         if not is_ocr_available() and not self.matcher.has_template("zen_pot_full"):
             logger.warning(
@@ -760,16 +884,17 @@ class ZenFarmBot:
             )
 
         self.notifier.send_text(
-            title="主线刷盆栽脚本已启动（目标：本周盆栽 10/10）",
+            title=f"主线刷盆栽脚本已启动（目标：本周盆栽 {goal_desc}）",
             content=(
                 f"目标关卡: {self.plan.level_name}（困难模式）\n"
+                f"盆栽目标: 上限 {self.pot_max_limit}，达到 {self.pot_target_count} 自动停机\n"
                 f"预设阵容步数: {len(self.plan.plant_steps)} 步\n"
                 f"防卡死看门狗: {int(watchdog_sec // 60)} 分钟内未检测到预期流转画面自动发飞书\n"
                 f"设备: {self.adb.serial} ({self.profile.name})"
             ),
             force=True,
         )
-        logger.info("主线刷盆栽循环启动（目标=本周盆栽 10/10，按 Ctrl+C 退出）...")
+        logger.info("主线刷盆栽循环启动（目标=本周盆栽 %s，按 Ctrl+C 退出）...", goal_desc)
 
         while True:
             self._loop_tick += 1
