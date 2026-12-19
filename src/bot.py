@@ -362,6 +362,14 @@ class EndlessBot:
             return f"仅Boss({body})"
         return body
 
+    def _should_use_speed_up(self) -> bool:
+        """判断当前关卡是否应开启二倍速（总开关关闭，或 Boss 关开启「Boss 关不开启二倍速」时返回 False）。"""
+        if not bool(self.bot_cfg.get("auto_speed_up", True)):
+            return False
+        if self.is_boss_level and bool(self.bot_cfg.get("boss_disable_speed_up", False)):
+            return False
+        return True
+
     def _format_active_config_summary(self) -> str:
         """生成当前内存生效的关键运行参数摘要，供启动日志与热更新日志核对。"""
         snap = self.lineup_manager.snapshot
@@ -389,6 +397,12 @@ class EndlessBot:
         )
         ign_slots = list(self.lineup_cfg.get("ignore_replant_slots", []))
         watch_desc = self._format_watch_row_rules()
+        if not bool(self.bot_cfg.get("auto_speed_up", True)):
+            speed_desc = "关(1x)"
+        elif bool(self.bot_cfg.get("boss_disable_speed_up", False)):
+            speed_desc = "开(Boss关1x)"
+        else:
+            speed_desc = "开"
         return (
             f"第{self.current_level}/{int(self.bot_cfg.get('max_level', 149))}关"
             f"(每{int(self.bot_cfg.get('boss_every_n_levels', 5))}关Boss) | "
@@ -406,7 +420,7 @@ class EndlessBot:
             f"补阵={'开' if self.lineup_cfg.get('enabled', True) else '关'}"
             f"(延迟={float(self.lineup_cfg.get('battle_start_replant_delay_sec', 5.0)):.1f}s,"
             f"列={replant_cols or '全部'}{boss_replant_txt},免槽={ign_slots}) | "
-            f"安全(二倍速={'开' if self.bot_cfg.get('auto_speed_up', True) else '关(1x)'},"
+            f"安全(二倍速={speed_desc},"
             f"右侧旗子={'开' if self.bot_cfg.get('click_right_flag_on_start', False) else '关'},"
             f"推车={'开' if self.safety_cfg.get('monitor_lawnmowers', True) else '关'},"
             f"行重开={watch_desc},"
@@ -2236,8 +2250,8 @@ class EndlessBot:
             return frame
 
         # 步骤 0：严格遵守「开始游戏先开二倍速，再检测豆子满不满」
-        # 开启自动二倍速且存在 btn_speed_off 模板时，必须先确认二倍速生效并等待 1.5s 让底部豆槽完全滑出稳定
-        auto_speed = bool(self.bot_cfg.get("auto_speed_up", True))
+        # 开启自动二倍速（且非 Boss 关 1x 模式）并存在 btn_speed_off 模板时，先确认二倍速生效并等待 1.5s 让底部豆槽完全滑出稳定
+        auto_speed = self._should_use_speed_up()
         if auto_speed and self.matcher.has_template("btn_speed_off"):
             if self._speed_up_confirmed_at <= 0:
                 logger.debug("二倍速尚未确认开启，暂缓检测能量豆与种植能量花")
@@ -2503,10 +2517,10 @@ class EndlessBot:
                 )
 
         def _restore_2x_after_lily(cur_f: np.ndarray) -> None:
-            """若种花前曾临时降回 1 倍速且总开关仍开启二倍速，收豆结束后自动恢复二倍速。"""
+            """若种花前曾临时降回 1 倍速且当前关卡仍应开启二倍速，收豆结束后自动恢复二倍速。"""
             if not temp_slowed_for_lily or self._is_stopped():
                 return
-            if not bool(self.bot_cfg.get("auto_speed_up", True)):
+            if not self._should_use_speed_up():
                 return
             if not self.matcher.has_template("btn_speed_off"):
                 return
@@ -3528,7 +3542,7 @@ class EndlessBot:
         # 关键防抢跑保护：开局播“准备/安放/植物”过场时右上角会先出现 btn_pause，此时加速键与右侧旗子均尚未出现；
         # 即使未截取 btn_speed_on 模板，也不能在第 0 秒把“暂未看到 btn_speed_off”误判为“已开二倍速”，
         # 必须等待实际点掉 btn_speed_off，或等满过场超时窗口(6.5s)再放行，根治过场期提前点空旗子/喂豆/换植物。
-        auto_speed = bool(self.bot_cfg.get("auto_speed_up", True))
+        auto_speed = self._should_use_speed_up()
         speed_ready = True
         hud_wait_timeout_sec = 6.5
         if auto_speed and self.matcher.has_template("btn_speed_off"):
@@ -3617,9 +3631,18 @@ class EndlessBot:
                             hud_wait_timeout_sec,
                         )
         else:
-            # 二倍速总开关已关闭（1 倍速模式）或未截取 btn_speed_off 模板
+            # 二倍速已关闭（全局 1 倍速或当前 Boss 关设为保持 1 倍速）或未截取 btn_speed_off 模板
             if not auto_speed:
-                slowed_now, latest_frame = self._try_switch_to_1x_speed(latest_frame, "二倍速开关已关闭")
+                slow_reason = (
+                    "Boss关不开启二倍速"
+                    if (
+                        self.is_boss_level
+                        and bool(self.bot_cfg.get("boss_disable_speed_up", False))
+                        and bool(self.bot_cfg.get("auto_speed_up", True))
+                    )
+                    else "二倍速开关已关闭"
+                )
+                slowed_now, latest_frame = self._try_switch_to_1x_speed(latest_frame, slow_reason)
                 if slowed_now and self._battle_hud_ready_at <= 0:
                     self._battle_hud_ready_at = time.time()
                 if (
@@ -3631,7 +3654,8 @@ class EndlessBot:
                 ):
                     self._warned_no_speed_on_tpl = True
                     logger.info(
-                        "提示：已关闭二倍速（1 倍速模式）；尚未记录加速键坐标（且未截 btn_speed_on），下一关出现未加速图标后将自动记忆，或可在模板工具截取 btn_speed_on。"
+                        "提示：%s（1 倍速模式）；尚未记录加速键坐标（且未截 btn_speed_on），下一关出现未加速图标后将自动记忆，或可在模板工具截取 btn_speed_on。",
+                        slow_reason,
                     )
             # 1 倍速模式下若存在 btn_speed_off 模板，用其首次出现作为过场结束、战斗 HUD 就绪信号（超时 6.5s 兜底）
             if self._battle_hud_ready_at <= 0:
@@ -3949,10 +3973,11 @@ class EndlessBot:
         tick_action_ts = time.time()
         boss_feed_delay = float(self.boss_cfg.get("boss_feed_start_delay_sec", 2.0))
         if self.is_boss_level:
-            # Boss 关一旦真正确认开启二倍速（过场已结束），即可按 boss_feed_delay 立刻先换 [豆] 格，不额外拖延
+            # Boss 关一旦真正确认 HUD 就绪（2x 开启成功，或 Boss 1x 模式已检出加速键/切回 1x），即可按 boss_feed_delay 立刻先换 [豆] 格
+            hud_confirmed_now = self._speed_up_really_confirmed or ((not auto_speed) and self._battle_hud_ready_at > 0)
             swap_delay = min(
                 start_replant_delay,
-                boss_feed_delay if self._speed_up_really_confirmed else max(1.8, boss_feed_delay),
+                boss_feed_delay if hud_confirmed_now else max(1.8, boss_feed_delay),
             )
         else:
             swap_delay = start_replant_delay

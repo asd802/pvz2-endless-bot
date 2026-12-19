@@ -1700,6 +1700,18 @@ class EndlessControlCenterApp:
             activebackground="#222831",
         ).pack(anchor="w")
 
+        self.var_boss_disable_speed = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            grp_bot,
+            text="Boss 关不开启二倍速（普通关 2x，进入 Boss 关自动保持/切回 1 倍速）",
+            variable=self.var_boss_disable_speed,
+            bg="#222831",
+            fg="#FFD54F",
+            selectcolor="#1A1F26",
+            activebackground="#222831",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w")
+
         self.var_click_right_flag = tk.BooleanVar(value=True)
         tk.Checkbutton(
             grp_bot,
@@ -2210,6 +2222,7 @@ class EndlessControlCenterApp:
             )
 
             self.var_auto_speed.set(bool(bot_c.get("auto_speed_up", True)))
+            self.var_boss_disable_speed.set(bool(bot_c.get("boss_disable_speed_up", False)))
             self.var_click_right_flag.set(bool(bot_c.get("click_right_flag_on_start", True)))
             self.var_right_flag_delay.set(float(bot_c.get("right_flag_delay_sec", 1.5)))
             self.var_boss_every.set(int(bot_c.get("boss_every_n_levels", 5)))
@@ -2309,6 +2322,7 @@ class EndlessControlCenterApp:
             self.world_cfg.overrides = {
                 "bot": {
                     "auto_speed_up": bool(self.var_auto_speed.get()),
+                    "boss_disable_speed_up": bool(self.var_boss_disable_speed.get()),
                     "click_right_flag_on_start": bool(self.var_click_right_flag.get()),
                     "right_flag_delay_sec": max(0.0, float(self.var_right_flag_delay.get())),
                     "boss_every_n_levels": max(1, int(self.var_boss_every.get())),
@@ -2474,6 +2488,7 @@ class EndlessControlCenterApp:
             self.var_max_retries,
             self.var_restart_method,
             self.var_auto_speed,
+            self.var_boss_disable_speed,
             self.var_click_right_flag,
             self.var_right_flag_delay,
             self.var_boss_every,
@@ -2497,16 +2512,21 @@ class EndlessControlCenterApp:
             var.trace_add("write", lambda *_a: (not self._loading_ui) and self._redraw_canvas())
         # 同步顶部【二倍速开关】按钮与【补阵与安全】勾选框外观一致
         self.var_auto_speed.trace_add("write", lambda *_a: self._refresh_speed_toggle_button())
+        self.var_boss_disable_speed.trace_add("write", lambda *_a: self._refresh_speed_toggle_button())
 
     def _refresh_speed_toggle_button(self) -> None:
-        """根据当前二倍速开关状态刷新顶部一键切换按钮的文字与高亮颜色。"""
+        """根据当前二倍速开关及 Boss 关 1x 选项刷新顶部一键切换按钮的文字与高亮颜色。"""
         if not hasattr(self, "btn_speed_toggle"):
             return
         on = bool(self.var_auto_speed.get())
-        self.btn_speed_toggle.config(
-            text="⚡ 二倍速:开" if on else "🐢 二倍速:关(1x)",
-            bg="#00897B" if on else "#6D4C41",
-        )
+        boss_1x = bool(self.var_boss_disable_speed.get()) if hasattr(self, "var_boss_disable_speed") else False
+        if not on:
+            btn_txt, btn_bg = "🐢 二倍速:关(1x)", "#6D4C41"
+        elif boss_1x:
+            btn_txt, btn_bg = "⚡ 二倍速:开(Boss1x)", "#00897B"
+        else:
+            btn_txt, btn_bg = "⚡ 二倍速:开", "#00897B"
+        self.btn_speed_toggle.config(text=btn_txt, bg=btn_bg)
 
     def _cmd_toggle_speed_up(self) -> None:
         """顶部一键开启/关闭二倍速：立即保存并热更新到运行中状态机（关闭后状态机自动切回 1 倍速）。"""

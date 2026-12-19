@@ -59,6 +59,8 @@ bot:
   expected_screen_timeout_sec: 600
   # 进入战斗后是否自动点二倍速（需在模板中截取未开启二倍速的按钮图）
   auto_speed_up: true
+  # 是否在 Boss 关关闭二倍速（true=普通关自动开二倍速，进入 Boss 关自动保持/切回 1 倍速，过关回普通关再恢复二倍速）
+  boss_disable_speed_up: false
   # 进入战斗开局是否自动点击右侧旗子（提前来波/加速出怪；需标定 right_flag 坐标或截取 btn_right_flag 模板）
   click_right_flag_on_start: true
   # 仅使用固定坐标 right_flag 时，进战后延迟几秒点击右侧旗子（默认 1.5s）
