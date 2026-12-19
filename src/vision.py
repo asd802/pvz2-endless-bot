@@ -982,6 +982,11 @@ def find_ocr_button(
         if any(bad in b.text for bad in forbidden_nearby_keywords)
     ]
 
+    # 若调用方显式要求查找某个关键字（例如重开流程明确查找“重新开始”），自动从默认禁词中放行该词，同时保留其余付费/放弃禁词
+    effective_excludes = tuple(
+        bad for bad in exclude_keywords if not any(bad in kw or kw in bad for kw in include_keywords)
+    )
+
     candidates: List[Tuple[int, int, int, float, int, OcrTextBox]] = []
     for box in boxes:
         if box.score < min_score:
@@ -989,7 +994,7 @@ def find_ocr_button(
         clean = re.sub(r"\s+", "", box.text)
         if not clean or len(clean) > max_text_len:
             continue
-        if any(bad in clean for bad in exclude_keywords):
+        if any(bad in clean for bad in effective_excludes):
             continue
 
         # 按 include_keywords 顺序确定优先级，并优先精确匹配与更短的纯按钮文字
