@@ -225,6 +225,8 @@ class EndlessBot:
         # 本关换植物目标卡槽的就绪亮度基准与动态冷却阈值（防止高亮度5阶卡在冷却中途被静态 min_val 误判就绪而提前铲空）
         self._cell_swap_slot_ready_val: Dict[int, float] = {}
         self._cell_swap_slot_dynamic_min_val: Dict[int, float] = {}
+        # 本关 Boss 后普通关是否已执行过一次“残留 Boss 植物视觉自检”（单关仅检一次，自愈漏恢复场景）
+        self._post_boss_restore_checked_level: int = -1
         # 下一次允许尝试种能量花的最早时间戳（成功种下用全冷却保护，失败按指数退避防止冷却期刷屏）
         self._next_power_lily_try_at: float = 0.0
         # 每个能量花卡槽的独立冷却保护截止时间与连续失败计数
@@ -317,6 +319,7 @@ class EndlessBot:
         self._shoveled_empty_cells.clear()
         self._cell_swap_slot_ready_val.clear()
         self._cell_swap_slot_dynamic_min_val.clear()
+        self._post_boss_restore_checked_level = -1
         self._last_pf_diag_log_at = 0.0
         self._logged_pf_status_this_level = False
         self._last_lily_wait_log_at = 0.0
@@ -1574,12 +1577,18 @@ class EndlessBot:
             self._cell_swap_cooldown_wait_since = 0.0
             if mode == "swap":
                 is_temp_boss_empty = (task.trigger == "boss" and task.restore_on_other_level and desired_slot == 0)
+                should_backup_normal = (
+                    task.trigger == "boss"
+                    and task.restore_on_other_level
+                    and (not task.swapped_active)
+                )
                 self.lineup_manager.update_single_cell_after_swap(
                     latest,
                     task.row,
                     task.col,
                     desired_slot,
                     record_empty_sample=not is_temp_boss_empty,
+                    backup_normal_patch=should_backup_normal,
                 )
                 if task.trigger == "boss":
                     task.swapped_active = True
@@ -1709,8 +1718,9 @@ class EndlessBot:
         self._reset_battle_runtime_state()
         self._replanted_for_level = -1
         self._cell_swaps_done_for_level = -1
-        # 仅当逢 Boss 关或命中 boss_buff_banner 模板时才标记为 Boss 关，避免普通关偶发弹窗被误切为 Boss 关策略
-        if self._is_scheduled_boss_level(self.current_level) or self.matcher.match(frame, "boss_buff_banner") is not None:
+        # 仅在当前确实是计划 Boss 关（如逢 5 关：85/90 关）进入选卡补给时，才标记 Boss 关并回滚上次失败残留的 Boss 换植物态；
+        # 打完 Boss 后的普通关（如第 86 关）也会弹出免费补给选卡页，严禁误切 Boss 关或清空 swapped_active 导致普通关不自动恢复原植物！
+        if self._is_scheduled_boss_level(self.current_level):
             self.is_boss_level = True
             self._rollback_boss_swaps_this_level(rollback_all_active=True)
         logger.info("第 %d 关：启动 Boss 补给选卡完整流程（自动衔接上限确认与二次确认，直至进入选植物卡界面）", self.current_level)
@@ -3756,6 +3766,9 @@ class EndlessBot:
                             boss_feed_target=bool(t.restore_boss_feed),
                             patch_file="",
                         )
+                    # 同步将 Boss 临时换植物前备份的普通关原植物小图还原，避免 Boss 植物图残留在普通关基准中
+                    if hasattr(self.lineup_manager, "restore_normal_backup_patch"):
+                        self.lineup_manager.restore_normal_backup_patch(t.row, t.col)
                 elif t.restore_slot == 0:
                     snap.cells.pop(key_str, None)
                     self.lineup_manager._cell_patches.pop(key_str, None)
@@ -3977,7 +3990,8 @@ class EndlessBot:
         # 必须等待实际点掉 btn_speed_off，或等满过场超时窗口(6.5s)再放行，根治过场期提前点空旗子/喂豆/换植物。
         auto_speed = self._should_use_speed_up()
         speed_ready = True
-        hud_wait_timeout_sec = 6.5
+        # 开局“准备/安放/植物”镜头回拉动画实测可达 7~10s，放宽超时上限至 11.5s，杜绝在过场中途提前扫描阵型或抢点
+        hud_wait_timeout_sec = 11.5
         if auto_speed and self.matcher.has_template("btn_speed_off"):
             speed_off = self.matcher.match(latest_frame, "btn_speed_off")
             if speed_off is not None:
@@ -4008,6 +4022,17 @@ class EndlessBot:
                                 self._right_flag_clicked_for_level = -1
                                 self._right_flag_attempts = 0
                                 self._next_right_flag_try_at = 0.0
+                                # 若过场超时曾提前跑过一次空结果补阵扫描，过场刚结束立即允许在稳定草坪上重新体检一次
+                                if (
+                                    self._replanted_for_level == self.current_level
+                                    and self._battle_replanted_count == 0
+                                    and not self._pending_replant_cells
+                                ):
+                                    logger.info(
+                                        "第 %d 关：过场刚结束，重置过场期阵型扫描标记以便在稳定画面重新补阵体检",
+                                        self.current_level,
+                                    )
+                                    self._replanted_for_level = -1
                             logger.info("二倍速已确认开启，战斗 HUD 已就绪（待底部豆槽稳定后开始检测能量豆）")
                     else:
                         speed_ready = False
@@ -4223,6 +4248,53 @@ class EndlessBot:
         # 严禁放在喂豆/换植物早退之后，彻底杜绝 Boss 关喂豆循环跳过安全监测导致未触发失败重开
         if self.is_boss_level and speed_ready:
             self._update_boss_hp_status(latest_frame, boss_bar_hit=meta.get("boss_bar_hit"))
+        # 步骤 2.0（Boss 后普通关残留植物视觉自愈）：若刚打完 Boss 进入普通关（如第 86 关），且因异常/手工接管/重启导致
+        # swapped_active=False 但画面上该格明显仍残留非原植物（与普通关基准 sim<0.56 且非空地 det>=0.45），自动拉起恢复流程！
+        if (
+            (not self.is_boss_level)
+            and speed_ready
+            and self.current_level > 1
+            and self._is_scheduled_boss_level(self.current_level - 1)
+            and self._post_boss_restore_checked_level != self.current_level
+            and self.world_cfg is not None
+            and self.world_cfg.cell_swaps
+            and self.lineup_manager.snapshot is not None
+            and (self._battle_hud_ready_at <= 0 or (now - self._battle_hud_ready_at) >= 0.8)
+        ):
+            self._post_boss_restore_checked_level = self.current_level
+            healed_cells: List[str] = []
+            ign_chk = self._get_ignored_replant_slots_set()
+            for t_chk in self.world_cfg.cell_swaps:
+                if (
+                    (not t_chk.enabled)
+                    or t_chk.trigger != "boss"
+                    or (not t_chk.restore_on_other_level)
+                    or t_chk.swapped_active
+                    or t_chk.restore_slot <= 0
+                    or self.current_level < max(1, int(t_chk.min_level))
+                ):
+                    continue
+                k_chk = f"{t_chk.row},{t_chk.col}"
+                ref_p = self.lineup_manager._cell_patches.get(k_chk)
+                spec_chk = self.lineup_manager.snapshot.cells.get(k_chk)
+                eff_chk = [s for s in spec_chk.slot_indices if s not in ign_chk] if spec_chk is not None else []
+                if ref_p is None or eff_chk != [t_chk.restore_slot]:
+                    continue
+                cur_p = crop_rect(latest_frame, self.profile.get_cell_rect(t_chk.row, t_chk.col))
+                sim_chk = compare_patch_similarity(cur_p, ref_p)
+                det_chk = compute_patch_detail_ratio(cur_p, ref_p)
+                if sim_chk < 0.56 and det_chk >= 0.45:
+                    t_chk.swapped_active = True
+                    healed_cells.append(f"{t_chk.row + 1}行{t_chk.col + 1}列(sim={sim_chk:.2f}/det={det_chk:.2f}->复#{t_chk.restore_slot})")
+            if healed_cells:
+                self._cell_swaps_done_for_level = -1
+                logger.info(
+                    "第 %d 关 (Boss后普通关) 视觉自检发现 %d 格疑似残留 Boss 植物，已自动触发恢复原普通关植物：%s",
+                    self.current_level,
+                    len(healed_cells),
+                    "、".join(healed_cells),
+                )
+
         lineup_enabled = bool(self.lineup_cfg.get("enabled", True)) and self.lineup_manager.snapshot is not None
         start_replant_delay = float(self.lineup_cfg.get("battle_start_replant_delay_sec", 5.0))
         start_scan_done = (not lineup_enabled) or (self._replanted_for_level == self.current_level)
@@ -4450,14 +4522,18 @@ class EndlessBot:
                     return True
 
         # 阶段 C：开局单次视觉基线补齐、开局被吃空位巡检与非阻塞冷却队列推进
+        # 必须等待 speed_ready 且 HUD 就绪落稳（>=0.8s），彻底杜绝“准备/安放/植物”过场镜头平移期间提前误扫阵型！
         replant_acted = False
-        if now - self._battle_started_at >= start_replant_delay:
+        replant_hud_settled = speed_ready and (
+            self._battle_hud_ready_at <= 0 or (now - self._battle_hud_ready_at) >= 0.8
+        )
+        if replant_hud_settled and (now - self._battle_started_at >= start_replant_delay):
             if self._ensure_visual_baselines(latest_frame):
                 self._replanted_for_level = self.current_level
                 start_scan_done = True
 
         if lineup_enabled and self._replanted_for_level != self.current_level:
-            if now - self._battle_started_at >= start_replant_delay:
+            if replant_hud_settled and (now - self._battle_started_at >= start_replant_delay):
                 prev_cnt = self._battle_replanted_count
                 keep_going, scanned_frame = self._run_battle_start_replant_scan()
                 if not keep_going:

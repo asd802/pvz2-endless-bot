@@ -282,16 +282,31 @@ class LineupManager:
         target_slot: int,
         boss_feed_override: Optional[bool] = None,
         record_empty_sample: bool = True,
+        backup_normal_patch: bool = False,
     ) -> None:
-        """场上执行“铲旧种新”换植物或切回还原成功后，立即同步更新该格子的卡槽绑定与视觉基准图块。"""
+        """场上执行“铲旧种新”换植物或切回还原成功后，立即同步更新该格子的卡槽绑定与视觉基准图块。
+
+        - backup_normal_patch=True（Boss 关临时换植物前）：先将原普通关基准图备份到 cell_r_c_normal_bak.png，
+          确保 Boss 战失败重开回滚时能完整还原普通关视觉基准，绝不让 Boss 植物图覆盖污染原基准。
+        """
         if self.snapshot is None or frame is None or frame.size == 0:
             return
         key_str = f"{row},{col}"
         patch = crop_rect(frame, self.profile.get_cell_rect(row, col))
+        self.patches_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"cell_{row}_{col}.png"
+        cell_path = self.patches_dir / fname
+        bak_path = self.patches_dir / f"cell_{row}_{col}_normal_bak.png"
+
+        # 步骤 1：Boss 关临时覆盖前先留存普通关原始基准备份（供失败重开回滚时精确还原）
+        if backup_normal_patch and cell_path.is_file():
+            try:
+                bak_path.write_bytes(cell_path.read_bytes())
+            except OSError as exc:
+                logger.debug("备份普通关基准小图失败 (%s): %s", bak_path, exc)
 
         if target_slot > 0:
-            fname = f"cell_{row}_{col}.png"
-            imwrite_unicode(self.patches_dir / fname, patch)
+            imwrite_unicode(cell_path, patch)
             existing = self.snapshot.cells.get(key_str)
             boss_flag = (
                 bool(boss_feed_override)
@@ -317,14 +332,35 @@ class LineupManager:
             if record_empty_sample:
                 if not any(p[0] == row and p[1] == col for p in self.snapshot.empty_cells):
                     self.snapshot.empty_cells.append([row, col])
-                fname = f"empty_{row}_{col}.png"
-                imwrite_unicode(self.patches_dir / fname, patch)
-                if fname not in self.snapshot.empty_patch_files:
-                    self.snapshot.empty_patch_files.append(fname)
+                empty_fname = f"empty_{row}_{col}.png"
+                imwrite_unicode(self.patches_dir / empty_fname, patch)
+                if empty_fname not in self.snapshot.empty_patch_files:
+                    self.snapshot.empty_patch_files.append(empty_fname)
                 self._empty_patches.append(patch)
                 logger.info("已将铲空格子 (%d行%d列) 从监控移除并加入空草坪样本", row + 1, col + 1)
             else:
                 logger.info("已将临时铲空格子 (%d行%d列) 暂停本关监控（待普通关自动恢复原植物）", row + 1, col + 1)
+
+    def restore_normal_backup_patch(self, row: int, col: int) -> bool:
+        """Boss 关重开/失败回滚时，将备份的普通关原植物基准图还原回 cell_r_c.png 并刷新内存缓存。"""
+        bak_path = self.patches_dir / f"cell_{row}_{col}_normal_bak.png"
+        if not bak_path.is_file():
+            return False
+        fname = f"cell_{row}_{col}.png"
+        cell_path = self.patches_dir / fname
+        try:
+            cell_path.write_bytes(bak_path.read_bytes())
+        except OSError as exc:
+            logger.debug("还原普通关基准备份失败 (%s): %s", bak_path, exc)
+            return False
+        img = imread_unicode(cell_path)
+        if img is None:
+            return False
+        key_str = f"{row},{col}"
+        self._cell_patches[key_str] = img
+        if self.snapshot is not None and key_str in self.snapshot.cells:
+            self.snapshot.cells[key_str].patch_file = fname
+        return True
 
     def load_snapshot(self, snapshot: LineupSnapshot) -> None:
         """绑定阵型快照并将所有基准小图一次性加载到内存。"""
@@ -557,6 +593,15 @@ class LineupManager:
                 and best_sim < 0.68
                 and detail_ratio <= empty_detail_max + 0.20
             )
+            # 压倒性空草坪判据：高度匹配空草坪(>=0.82)且远高于原植物(+0.22，如 4行3列 sim=0.50/emp=0.82/det=0.78)，
+            # 兼容邻格探叶/地砖裂纹抬高 det 的空位，同时活体植物 empty_sim 通常 <=0.70 不会误触发
+            decisively_empty = (
+                bool(self._empty_patches)
+                and empty_sim >= max(empty_threshold, 0.82)
+                and empty_sim >= best_sim + 0.22
+                and best_sim < 0.60
+                and detail_ratio <= empty_detail_max + 0.34
+            )
             severe_collapse = (
                 best_sim < 0.42
                 and detail_ratio <= empty_detail_max + 0.16
@@ -569,7 +614,14 @@ class LineupManager:
                     or (empty_sim >= max(empty_threshold, 0.78) and empty_sim >= best_sim - 0.04)
                 )
             )
-            return flat_empty or clearly_empty or overwhelmingly_empty or severe_collapse or slender_empty
+            return (
+                flat_empty
+                or clearly_empty
+                or overwhelmingly_empty
+                or decisively_empty
+                or severe_collapse
+                or slender_empty
+            )
 
         return best_sim < match_threshold or (
             bool(self._empty_patches)

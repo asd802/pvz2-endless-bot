@@ -4638,10 +4638,29 @@ class EndlessControlCenterApp:
                     self.world_cfg.snapshot.captured_at = wc.snapshot.captured_at
                     self.world_cfg.snapshot.empty_patch_files = list(wc.snapshot.empty_patch_files)
                     self.world_cfg.snapshot.lawnmower_patch_files = dict(wc.snapshot.lawnmower_patch_files)
-                    for key, spec in wc.snapshot.cells.items():
-                        cur_spec = self.world_cfg.snapshot.cells.get(key)
-                        if cur_spec is not None and spec.patch_file:
-                            cur_spec.patch_file = spec.patch_file
+                    # 同步后台换植物/恢复原植物引起的卡槽绑定、喂豆标记与基准文件名变更，防止界面随后热更新把旧卡槽覆盖回去
+                    if wc is not self.world_cfg:
+                        for key, spec in wc.snapshot.cells.items():
+                            cur_spec = self.world_cfg.snapshot.cells.get(key)
+                            if cur_spec is not None:
+                                cur_spec.slot_indices = list(spec.slot_indices)
+                                cur_spec.boss_feed_target = bool(spec.boss_feed_target)
+                                cur_spec.monitored = bool(spec.monitored)
+                                if spec.patch_file:
+                                    cur_spec.patch_file = spec.patch_file
+                            else:
+                                self.world_cfg.snapshot.cells[key] = CellLineupSpec(
+                                    row=spec.row,
+                                    col=spec.col,
+                                    slot_indices=list(spec.slot_indices),
+                                    monitored=bool(spec.monitored),
+                                    boss_feed_target=bool(spec.boss_feed_target),
+                                    normal_feed_target=bool(spec.normal_feed_target),
+                                    patch_file=str(spec.patch_file),
+                                )
+                        # 若后台已将某格从监控中铲空移除（如临时腾空），同步移除界面旧缓存
+                        for stale_k in [k for k in list(self.world_cfg.snapshot.cells.keys()) if k not in wc.snapshot.cells]:
+                            self.world_cfg.snapshot.cells.pop(stale_k, None)
                     self._refresh_cell_swaps_tree()
                     self._update_cell_swap_save_status(saved_now=False)
                     self._redraw_canvas()
