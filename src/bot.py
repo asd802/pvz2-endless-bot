@@ -341,6 +341,11 @@ class EndlessBot:
         norm_ranges = self._parse_normal_feed_ranges()
         norm_ranges_txt = ",".join(f"{int(lo)}-{int(hi)}%" for lo, hi in norm_ranges) if norm_ranges else "无"
         replant_cols = list(self.lineup_cfg.get("replant_columns", []))
+        boss_replant_on = bool(self.lineup_cfg.get("boss_replant_columns_enabled", False))
+        boss_replant_cols = list(self.lineup_cfg.get("boss_replant_columns", []))
+        boss_replant_txt = (
+            f",Boss列={boss_replant_cols or '过关再补'}" if boss_replant_on else ""
+        )
         ign_slots = list(self.lineup_cfg.get("ignore_replant_slots", []))
         watch_cols = list(self.safety_cfg.get("watch_damage_columns", [2]))
         return (
@@ -359,7 +364,7 @@ class EndlessBot:
             f"收豆1x={'开' if self.boss_cfg.get('power_lily_slow_down_1x', False) else '关'}) | "
             f"补阵={'开' if self.lineup_cfg.get('enabled', True) else '关'}"
             f"(延迟={float(self.lineup_cfg.get('battle_start_replant_delay_sec', 5.0)):.1f}s,"
-            f"列={replant_cols or '全部'},免槽={ign_slots}) | "
+            f"列={replant_cols or '全部'}{boss_replant_txt},免槽={ign_slots}) | "
             f"安全(二倍速={'开' if self.bot_cfg.get('auto_speed_up', True) else '关(1x)'},"
             f"右侧旗子={'开' if self.bot_cfg.get('click_right_flag_on_start', False) else '关'},"
             f"推车={'开' if self.safety_cfg.get('monitor_lawnmowers', True) else '关'},"
@@ -1582,9 +1587,9 @@ class EndlessBot:
         # 步骤 0.5：先执行本关场上换植物任务（铲旧种新，[豆]格优先），避免与补阵冲突
         frame = self._run_cell_swaps(frame, in_battle=False)
 
-        # 步骤 1：每关仅执行一次完整自动补阵巡检
+        # 步骤 1：每关仅执行一次完整自动补阵巡检（Boss 关按需仅补指定列，其余列等回普通关再补）
         if self._replanted_for_level != self.current_level:
-            report = self.lineup_manager.inspect_and_replant()
+            report = self.lineup_manager.inspect_and_replant(is_boss_level=self.is_boss_level)
             if not report.ok:
                 title = "阵型大面积受损（触发补阵熔断）" if report.fused else "自动补阵失败，需要人工处理"
                 return self._pause_and_alert(
@@ -2904,7 +2909,27 @@ class EndlessBot:
         保证“只有下一关开始时才会补种”：每关只扫描一次，检出的缺损格放入待补种队列按冷却依次补齐。
         """
         self._replanted_for_level = self.current_level
-        missing, latest_frame = self.lineup_manager.scan_missing_cells_double_frame()
+        # Boss 关若开启独立限定补阵列：仅巡检并补种指定列，其余列自动留待 Boss 关通过后回普通关补齐
+        if self.is_boss_level and bool(self.lineup_cfg.get("boss_replant_columns_enabled", False)):
+            raw_bcols = self.lineup_cfg.get("boss_replant_columns", [])
+            boss_cols_1b = sorted(
+                {int(c) for c in raw_bcols if str(c).isdigit() and 1 <= int(c) <= 9}
+            ) if isinstance(raw_bcols, list) else []
+            if not boss_cols_1b:
+                logger.info(
+                    "第 %d 关 (Boss关) 已开启 Boss 专属补阵列且未勾选补种列，本关跳过开局补阵（其余列将在过关回普通关后再补）。",
+                    self.current_level,
+                )
+                return True, self.adb.screencap_fast()
+            logger.info(
+                "第 %d 关 (Boss关) 启用 Boss 专属补阵列：本关仅补第 %s 列，其余列将在 Boss 关通过后回普通关再补。",
+                self.current_level,
+                boss_cols_1b,
+            )
+
+        missing, latest_frame = self.lineup_manager.scan_missing_cells_double_frame(
+            is_boss_level=self.is_boss_level
+        )
         if not missing:
             logger.info("第 %d 关开局阵型体检通过：所有受监控格子均完好。", self.current_level)
             return True, latest_frame
@@ -3958,7 +3983,7 @@ class EndlessBot:
             )
 
         # 逐格绘制 5×9 补阵监控诊断结果（红=会补种，橙=低分未达阈值，紫=缺基准/免补/未绑卡/列过滤，绿=完好）
-        cell_diags = self.lineup_manager.diagnose_all_cells(frame)
+        cell_diags = self.lineup_manager.diagnose_all_cells(frame, is_boss_level=self.is_boss_level)
         miss_list: List[str] = []
         skip_list: List[str] = []
         border_list: List[str] = []

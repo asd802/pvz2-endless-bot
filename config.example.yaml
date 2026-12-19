@@ -74,6 +74,10 @@ lineup:
   ignore_replant_slots: []
   # 可选：限定仅对指定列号（1~9）执行开局补阵（如只补前排可写 [6, 7]；留空 [] 表示全部已绑定的监控列都检查）
   replant_columns: []
+  # 可选：Boss 关是否启用独立限定补阵列（true=Boss 关只补下方 boss_replant_columns 指定的列，其余列等 Boss 关通过后回普通关再补）
+  boss_replant_columns_enabled: false
+  # Boss 关独立限定补种列号（1~9，仅在 boss_replant_columns_enabled=true 时生效；留空 [] 表示 Boss 关不补任何列，全部留待过关回普通关再补）
+  boss_replant_columns: []
   # 判定格子与基准植物图“匹配”的最低综合相似度（0~1，默认 0.68）
   cell_match_threshold: 0.68
   # 判定格子高置信度退化为“空草坪”的最低相似度（默认 0.78，防活植物误匹配）

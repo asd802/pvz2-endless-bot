@@ -577,27 +577,50 @@ class LineupManager:
             and best_sim < match_threshold + 0.12
         )
 
+    def _resolve_allowed_replant_cols(self, is_boss_level: bool = False) -> Optional[set]:
+        """解析当前关卡允许执行自动补阵的列索引集合（0~8）。
+
+        返回值语义：
+        - None：不限制列（全部已绑定监控格均参与开局补阵）；
+        - 非空 set：仅补种集合内的列（其余列跳过）；
+        - 空 set()：仅在 Boss 关开启独立限定补阵列且未勾选任何列时出现，表示本 Boss 关不补阵，
+          所有缺损列留待 Boss 关通过后回到普通关再统一补齐。
+        """
+        if is_boss_level and bool(self.lineup_cfg.get("boss_replant_columns_enabled", False)):
+            raw_boss_cols = self.lineup_cfg.get("boss_replant_columns", [])
+            if isinstance(raw_boss_cols, list):
+                return {int(c) - 1 for c in raw_boss_cols if str(c).isdigit() and 1 <= int(c) <= 9}
+            return set()
+
+        raw_replant_cols = self.lineup_cfg.get("replant_columns", [])
+        if isinstance(raw_replant_cols, list) and raw_replant_cols:
+            parsed = {int(c) - 1 for c in raw_replant_cols if str(c).isdigit() and 1 <= int(c) <= 9}
+            return parsed if parsed else None
+        return None
+
     def detect_missing_cells(
         self,
         frame1: np.ndarray,
         frame2: np.ndarray,
+        is_boss_level: bool = False,
     ) -> List[MissingCell]:
         """利用双帧画面交叉比对，检出所有被吃空/消失的缺损格子。
 
         默认开启 replant_only_when_empty：仅在植物完全消失/变成空草坪时触发补种，
-        忽略仅残血裂纹但仍存活的前排植物，避免无效覆盖种植。
+        忽略仅残血裂纹但仍存活的前排植物，避免无效覆盖种植；
+        Boss 关若启用独立限定补阵列，仅巡检指定列，其余列自动留待过关回普通关再补。
         """
         if self.snapshot is None:
             return []
 
         match_threshold = float(self.lineup_cfg.get("cell_match_threshold", 0.68))
-        # 可选：限定仅巡检补种指定列（如 [6, 7]）；留空表示巡检全部已绑定监控格
-        raw_replant_cols = self.lineup_cfg.get("replant_columns", [])
-        allowed_cols = (
-            {int(c) - 1 for c in raw_replant_cols if 1 <= int(c) <= 9}
-            if isinstance(raw_replant_cols, list) and raw_replant_cols
-            else None
-        )
+        # 按当前是否 Boss 关解析允许补种的列集合（None=全列，set()=Boss关暂不补任何列）
+        allowed_cols = self._resolve_allowed_replant_cols(is_boss_level=is_boss_level)
+        boss_filter_active = is_boss_level and bool(self.lineup_cfg.get("boss_replant_columns_enabled", False))
+        if allowed_cols is not None and len(allowed_cols) == 0:
+            logger.info("Boss 关已启用独立补阵列且未指定补种列，跳过本关开局补阵（其余列将在 Boss 关通过后回普通关再补）")
+            return []
+
         ignored_slots = self._get_ignored_replant_slots()
         missing: List[MissingCell] = []
         diag_records: List[Tuple[float, float, float, int, int, List[int]]] = []
@@ -607,7 +630,8 @@ class LineupManager:
             if not spec.monitored:
                 continue
             if allowed_cols is not None and spec.col not in allowed_cols:
-                skipped_notes.append(f"{spec.row + 1}行{spec.col + 1}列(不在限定补阵列)")
+                skip_tag = "非Boss补阵列(过关再补)" if boss_filter_active else "不在限定补阵列"
+                skipped_notes.append(f"{spec.row + 1}行{spec.col + 1}列({skip_tag})")
                 continue
             if not spec.slot_indices:
                 skipped_notes.append(f"{spec.row + 1}行{spec.col + 1}列(未绑卡槽)")
@@ -680,17 +704,13 @@ class LineupManager:
         missing.sort(key=lambda m: (m.col, m.row))
         return missing
 
-    def diagnose_all_cells(self, frame: np.ndarray) -> List[Dict[str, object]]:
+    def diagnose_all_cells(self, frame: np.ndarray, is_boss_level: bool = False) -> List[Dict[str, object]]:
         """对单帧画面逐格诊断全部已登记监控格的状态与原因，供【一键识别诊断】直观排查某格为何不补种。"""
         if self.snapshot is None or frame is None or frame.size == 0:
             return []
 
-        raw_replant_cols = self.lineup_cfg.get("replant_columns", [])
-        allowed_cols = (
-            {int(c) - 1 for c in raw_replant_cols if 1 <= int(c) <= 9}
-            if isinstance(raw_replant_cols, list) and raw_replant_cols
-            else None
-        )
+        allowed_cols = self._resolve_allowed_replant_cols(is_boss_level=is_boss_level)
+        boss_filter_active = is_boss_level and bool(self.lineup_cfg.get("boss_replant_columns_enabled", False))
         ignored_slots = self._get_ignored_replant_slots()
         rows: List[Dict[str, object]] = []
 
@@ -709,7 +729,7 @@ class LineupManager:
             }
             if allowed_cols is not None and spec.col not in allowed_cols:
                 item["status"] = "SKIP"
-                item["reason"] = "不在限定补阵列"
+                item["reason"] = "非Boss补阵列(过关再补)" if boss_filter_active else "不在限定补阵列"
                 rows.append(item)
                 continue
             if not spec.slot_indices:
@@ -746,12 +766,14 @@ class LineupManager:
             rows.append(item)
         return rows
 
-    def scan_missing_cells_double_frame(self) -> Tuple[List[MissingCell], np.ndarray]:
+    def scan_missing_cells_double_frame(
+        self, is_boss_level: bool = False
+    ) -> Tuple[List[MissingCell], np.ndarray]:
         """间隔 0.35 秒连续抓取双帧并检出缺失格子，返回 (缺失列表, 最新帧)。"""
         frame1 = self.adb.screencap()
         time.sleep(0.35)
         frame2 = self.adb.screencap()
-        missing = self.detect_missing_cells(frame1, frame2)
+        missing = self.detect_missing_cells(frame1, frame2, is_boss_level=is_boss_level)
         return missing, frame2
 
     def try_replant_cell_once(
@@ -878,13 +900,13 @@ class LineupManager:
             latest_frame,
         )
 
-    def inspect_and_replant(self) -> ReplantReport:
+    def inspect_and_replant(self, is_boss_level: bool = False) -> ReplantReport:
         """在静态布阵阶段执行完整巡检、熔断校验、分层自动补种与复检。"""
         if not bool(self.lineup_cfg.get("enabled", True)) or self.snapshot is None:
             return ReplantReport(ok=True)
 
-        # 步骤 1：双帧交叉比对检出缺失格子
-        missing, latest_frame = self.scan_missing_cells_double_frame()
+        # 步骤 1：双帧交叉比对检出缺失格子（Boss 关按需应用独立限定补阵列）
+        missing, latest_frame = self.scan_missing_cells_double_frame(is_boss_level=is_boss_level)
         if not missing:
             logger.info("局间阵型体检通过：所有 %d 个受监控格子完好。", len(self._cell_patches))
             return ReplantReport(ok=True)

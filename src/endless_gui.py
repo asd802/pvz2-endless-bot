@@ -1424,7 +1424,7 @@ class EndlessControlCenterApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(anchor="w")
 
-        tk.Label(grp_rep, text="限定补阵列（全不勾 = 全部受监控格）:", bg="#222831", fg="#B0BEC5", font=("Microsoft YaHei UI", 8)).pack(
+        tk.Label(grp_rep, text="普通关限定补阵列（全不勾 = 全部受监控格）:", bg="#222831", fg="#B0BEC5", font=("Microsoft YaHei UI", 8)).pack(
             anchor="w", pady=(4, 1)
         )
         rep_col_row = tk.Frame(grp_rep, bg="#222831")
@@ -1443,6 +1443,50 @@ class EndlessControlCenterApp:
                 selectcolor="#1A1F26",
                 activebackground="#222831",
             ).pack(side="left", padx=1)
+
+        # Boss 关独立限定补阵列（开启后 Boss 关仅补勾选的列，其余列等 Boss 关通过后回普通关自动补齐）
+        self.var_boss_replant_cols_on = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            grp_rep,
+            text="Boss 关仅补指定列（其余列等 Boss 关通过后回普通关再补）",
+            variable=self.var_boss_replant_cols_on,
+            command=self._redraw_canvas,
+            bg="#222831",
+            fg="#FFD54F",
+            selectcolor="#1A1F26",
+            activebackground="#222831",
+            font=("Microsoft YaHei UI", 8, "bold"),
+        ).pack(anchor="w", pady=(5, 1))
+        boss_rep_col_row = tk.Frame(grp_rep, bg="#222831")
+        boss_rep_col_row.pack(fill="x")
+        self.var_boss_replant_cols: Dict[int, tk.BooleanVar] = {}
+        for c in range(1, 10):
+            bv = tk.BooleanVar(value=False)
+            self.var_boss_replant_cols[c] = bv
+
+            def _on_boss_col_click(col_var: tk.BooleanVar = bv) -> None:
+                # 勾选任意 Boss 补阵列时若主开关未开启则自动开启，减少漏勾误解
+                if col_var.get() and not self.var_boss_replant_cols_on.get():
+                    self.var_boss_replant_cols_on.set(True)
+                self._redraw_canvas()
+
+            tk.Checkbutton(
+                boss_rep_col_row,
+                text=str(c),
+                variable=bv,
+                command=_on_boss_col_click,
+                bg="#222831",
+                fg="#FFE082",
+                selectcolor="#1A1F26",
+                activebackground="#222831",
+            ).pack(side="left", padx=1)
+        tk.Label(
+            grp_rep,
+            text="提示：开启上面开关后，勾选列=Boss关仅补这些列；全不勾=Boss关不补阵，过关回普通关统一补齐。",
+            bg="#222831",
+            fg="#90A4AE",
+            font=("Microsoft YaHei UI", 7),
+        ).pack(anchor="w", pady=(0, 3))
 
         self.var_replant_delay = tk.DoubleVar(value=5.0)
         self._add_form_row(
@@ -2060,6 +2104,10 @@ class EndlessControlCenterApp:
             rep_cols = {int(c) for c in lin_c.get("replant_columns", []) if str(c).isdigit()}
             for c, var in self.var_replant_cols.items():
                 var.set(c in rep_cols)
+            self.var_boss_replant_cols_on.set(bool(lin_c.get("boss_replant_columns_enabled", False)))
+            boss_rep_cols = {int(c) for c in lin_c.get("boss_replant_columns", []) if str(c).isdigit()}
+            for c, var in self.var_boss_replant_cols.items():
+                var.set(c in boss_rep_cols)
             self.var_replant_delay.set(float(lin_c.get("battle_start_replant_delay_sec", 5.0)))
             self.var_max_replant_cells.set(int(lin_c.get("max_auto_replant_cells", 10)))
             self.var_detail_max.set(float(lin_c.get("empty_detail_ratio_max", 0.52)))
@@ -2165,6 +2213,7 @@ class EndlessControlCenterApp:
 
             ignored_slots = self._get_current_ignored_slots()
             replant_cols = sorted(c for c, v in self.var_replant_cols.items() if v.get())
+            boss_replant_cols = sorted(c for c, v in self.var_boss_replant_cols.items() if v.get())
             watch_cols = sorted(c for c, v in self.var_watch_cols.items() if v.get())
 
             try:
@@ -2186,6 +2235,8 @@ class EndlessControlCenterApp:
                     "replant_only_when_empty": bool(self.var_replant_only_empty.get()),
                     "ignore_replant_slots": ignored_slots,
                     "replant_columns": replant_cols,
+                    "boss_replant_columns_enabled": bool(self.var_boss_replant_cols_on.get()),
+                    "boss_replant_columns": boss_replant_cols,
                     "battle_start_replant_delay_sec": max(1.0, float(self.var_replant_delay.get())),
                     "max_auto_replant_cells": max(1, int(self.var_max_replant_cells.get())),
                     "empty_detail_ratio_max": float(self.var_detail_max.get()),
@@ -2349,6 +2400,8 @@ class EndlessControlCenterApp:
             self.var_quick_swap_min_level,
         ]
         tracked_vars.extend(self.var_replant_cols.values())
+        tracked_vars.append(self.var_boss_replant_cols_on)
+        tracked_vars.extend(self.var_boss_replant_cols.values())
         tracked_vars.extend(self.var_watch_cols.values())
         for var in tracked_vars:
             var.trace_add("write", self._schedule_auto_apply)
@@ -2627,6 +2680,11 @@ class EndlessControlCenterApp:
         use_boss_for_norm = bool(self.var_norm_use_boss_cells.get())
         watch_cols = {c - 1 for c, v in self.var_watch_cols.items() if v.get()}
         replant_cols = {c - 1 for c, v in self.var_replant_cols.items() if v.get()}
+        boss_replant_cols = (
+            {c - 1 for c, v in self.var_boss_replant_cols.items() if v.get()}
+            if bool(self.var_boss_replant_cols_on.get())
+            else set()
+        )
         swap_map: Dict[Tuple[int, int], List[CellSwapTask]] = {}
         for t in self.world_cfg.cell_swaps:
             if t.enabled:
@@ -2653,7 +2711,7 @@ class EndlessControlCenterApp:
                 font=("Microsoft YaHei UI", 8, "bold"),
             )
 
-        # 2. 绘制列号提示（标出后排监控列与限定补阵列）
+        # 2. 绘制列号提示（标出后排监控列、普通关补阵列与 Boss 专属补阵列 B）
         for col in range(9):
             top_rect = self.profile.get_cell_rect(0, col)
             cx = (top_rect.x1 + top_rect.x2) * 0.5 * sc
@@ -2666,6 +2724,9 @@ class EndlessControlCenterApp:
             if col in replant_cols:
                 col_tag += "补"
                 col_fg = "#A5D6A7"
+            if col in boss_replant_cols:
+                col_tag += "B"
+                col_fg = "#FFD54F"
             self.canvas.create_text(cx, cy, text=col_tag, fill=col_fg, font=("Microsoft YaHei UI", 8, "bold"))
 
         # 3. 绘制 5×9 草坪网格与每个格子的叠加信息
