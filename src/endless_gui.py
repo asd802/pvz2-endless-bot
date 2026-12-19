@@ -1395,7 +1395,7 @@ class EndlessControlCenterApp:
         )
 
     def _build_tab_replant_safety(self, tab: tk.Frame) -> None:
-        """构建【补阵与安全】参数面板（开局自动补阵、小推车、后排监控列、重开与基础运行）。"""
+        """构建【补阵与安全】参数面板（开局自动补阵、小推车、按行存活防线保护、重开与基础运行）。"""
         # 1. 自动补阵
         grp_rep = ttk.LabelFrame(tab, text="开局单次自动补阵", style="Dark.TLabelframe", padding=8)
         grp_rep.pack(fill="x", pady=(0, 8))
@@ -1519,8 +1519,8 @@ class EndlessControlCenterApp:
             lambda p: tk.Spinbox(p, from_=20.0, to=200.0, increment=5.0, width=8, textvariable=self.var_slot_min_val),
         )
 
-        # 2. 小推车与后排受损重开
-        grp_safe = ttk.LabelFrame(tab, text="小推车与后排受损防线保护", style="Dark.TLabelframe", padding=8)
+        # 2. 小推车与按行存活防线保护
+        grp_safe = ttk.LabelFrame(tab, text="小推车与按行存活防线保护", style="Dark.TLabelframe", padding=8)
         grp_safe.pack(fill="x", pady=(0, 8))
 
         self.var_mower_on = tk.BooleanVar(value=True)
@@ -1564,58 +1564,78 @@ class EndlessControlCenterApp:
         watch_hdr.pack(fill="x", pady=(6, 1))
         tk.Label(
             watch_hdr,
-            text="按列存活少于几棵即重开（0=不监控；如2列填5=掉1棵重开，4列填3=少于3棵重开）:",
+            text="按行存活少于几棵即重开（0=不监控；如填3=该行只剩0~2棵重开，自动按该行实际植物数封顶）:",
             bg="#222831",
             fg="#90CAF9",
             font=("Microsoft YaHei UI", 8, "bold"),
-            wraplength=365,
+            wraplength=310,
             justify="left",
         ).pack(side="left", anchor="w")
 
         def _cmd_clear_watch_min_alive() -> None:
             ok = messagebox.askyesno(
-                "确认清零按列重开规则",
-                "是否确认将全部 1~9 列的「最少存活重开数」清零？\n影响：清零后将关闭按列存活植物数触发自动重开。",
+                "确认清零按行重开规则",
+                "是否确认将全部 1~5 行的「最少存活重开数」清零？\n影响：清零后将关闭按行存活植物数触发自动重开。",
                 parent=self.root,
             )
             if not ok:
                 return
-            for var_c in self.var_watch_col_min.values():
-                var_c.set(0)
+            for var_r in self.var_watch_row_min.values():
+                var_r.set(0)
+            self._redraw_canvas()
+
+        def _cmd_set_all_watch_rows() -> None:
+            cur_vals = [v.get() for v in self.var_watch_row_min.values()]
+            init_v = cur_vals[0] if cur_vals else 3
+            val = simpledialog.askinteger(
+                "全行统一设置最少存活数",
+                "请输入 1~5 行统一的最少存活植物数（0~9）：\n说明：某行当前存活少于该数即重开；填 0 表示全部关闭。",
+                initialvalue=max(0, min(9, int(init_v))),
+                minvalue=0,
+                maxvalue=9,
+                parent=self.root,
+            )
+            if val is None:
+                return
+            if val == 0:
+                _cmd_clear_watch_min_alive()
+                return
+            for var_r in self.var_watch_row_min.values():
+                var_r.set(int(val))
             self._redraw_canvas()
 
         self._mini_btn(watch_hdr, "全清(0)", _cmd_clear_watch_min_alive, "#546E7A").pack(side="right", padx=2)
+        self._mini_btn(watch_hdr, "全行统一", _cmd_set_all_watch_rows, "#1565C0").pack(side="right", padx=2)
 
-        # 分两排展示 1~5 列与 6~9 列的最少存活数输入框（0~5），紧凑清晰且支持每列独立设置
-        self.var_watch_col_min: Dict[int, tk.IntVar] = {}
-        for row_cols in ((1, 2, 3, 4, 5), (6, 7, 8, 9)):
-            w_row = tk.Frame(grp_safe, bg="#222831")
-            w_row.pack(fill="x", pady=1)
-            for c in row_cols:
-                v = tk.IntVar(value=(5 if c == 2 else 0))
-                self.var_watch_col_min[c] = v
-                cell_f = tk.Frame(w_row, bg="#222831")
-                cell_f.pack(side="left", padx=(0, 8))
-                tk.Label(
-                    cell_f,
-                    text=f"{c}列<",
-                    bg="#222831",
-                    fg="#ECEFF1",
-                    font=("Microsoft YaHei UI", 8),
-                ).pack(side="left")
-                tk.Spinbox(
-                    cell_f,
-                    from_=0,
-                    to=5,
-                    width=2,
-                    textvariable=v,
-                    command=self._redraw_canvas,
-                ).pack(side="left")
+        # 单排展示第 1~5 行的最少存活植物数输入框（0~9，默认每行 3 棵），支持每行独立调整
+        self.var_watch_row_min: Dict[int, tk.IntVar] = {}
+        w_row = tk.Frame(grp_safe, bg="#222831")
+        w_row.pack(fill="x", pady=2)
+        for r in range(1, 6):
+            v = tk.IntVar(value=3)
+            self.var_watch_row_min[r] = v
+            cell_f = tk.Frame(w_row, bg="#222831")
+            cell_f.pack(side="left", padx=(0, 10))
+            tk.Label(
+                cell_f,
+                text=f"{r}行<",
+                bg="#222831",
+                fg="#ECEFF1",
+                font=("Microsoft YaHei UI", 8),
+            ).pack(side="left")
+            tk.Spinbox(
+                cell_f,
+                from_=0,
+                to=9,
+                width=2,
+                textvariable=v,
+                command=self._redraw_canvas,
+            ).pack(side="left")
 
         self.var_watch_boss_only = tk.BooleanVar(value=False)
         tk.Checkbutton(
             grp_safe,
-            text="仅在 Boss 关启用按列存活数重开（不勾 = 普通关与 Boss 关均生效）",
+            text="仅在 Boss 关启用按行存活数重开（不勾 = 普通关与 Boss 关均生效）",
             variable=self.var_watch_boss_only,
             bg="#222831",
             fg="#FFD54F",
@@ -1627,7 +1647,7 @@ class EndlessControlCenterApp:
         self.var_dmg_require_low_detail = tk.BooleanVar(value=True)
         tk.Checkbutton(
             grp_safe,
-            text="后排监控结合低纹理校验（杜绝植物开火/紫瓷砖特效误判重开）",
+            text="按行受损监控结合低纹理校验（杜绝植物开火/紫瓷砖特效误判重开）",
             variable=self.var_dmg_require_low_detail,
             bg="#222831",
             fg="#A5D6A7",
@@ -1639,13 +1659,13 @@ class EndlessControlCenterApp:
         self.var_dmg_th = tk.DoubleVar(value=0.48)
         self._add_form_row(
             grp_safe,
-            "后排受损相似度阈值:",
+            "行受损相似度阈值:",
             lambda p: tk.Spinbox(p, from_=0.20, to=0.80, increment=0.02, width=8, textvariable=self.var_dmg_th),
         )
         self.var_dmg_frames = tk.IntVar(value=2)
         self._add_form_row(
             grp_safe,
-            "后排受损连续确认帧数:",
+            "行受损连续确认帧数:",
             lambda p: tk.Spinbox(p, from_=1, to=6, width=8, textvariable=self.var_dmg_frames),
         )
         self.var_max_retries = tk.IntVar(value=5)
@@ -2163,24 +2183,22 @@ class EndlessControlCenterApp:
             self.var_mower_th.set(float(safe_c.get("lawnmower_match_threshold", 0.52)))
             self.var_mower_frames.set(int(safe_c.get("mower_confirm_frames", 3)))
 
-            raw_watch_map = safe_c.get("watch_column_min_alive", None)
+            raw_watch_map = safe_c.get("watch_row_min_alive", None)
             watch_min_loaded: Dict[int, int] = {}
             if isinstance(raw_watch_map, dict):
                 for k, v in raw_watch_map.items():
                     try:
-                        kc = int(k)
+                        kr = int(k)
                         kv = int(v)
                     except (TypeError, ValueError):
                         continue
-                    if 1 <= kc <= 9 and kv >= 1:
-                        watch_min_loaded[kc] = min(5, kv)
+                    if 1 <= kr <= 5 and kv >= 1:
+                        watch_min_loaded[kr] = min(9, kv)
             else:
-                # 兼容旧版 watch_damage_columns：原勾选列自动回填为 5（满阵 5 棵即掉 1 棵重开）
-                for c_old in safe_c.get("watch_damage_columns", [2]):
-                    if str(c_old).isdigit() and 1 <= int(c_old) <= 9:
-                        watch_min_loaded[int(c_old)] = 5
-            for c, var in self.var_watch_col_min.items():
-                var.set(watch_min_loaded.get(c, 0))
+                # 首次升级尚未设置按行存活重开数时，默认 1~5 行均为 3（任意一行少于 3 棵触发重开）
+                watch_min_loaded = {r: 3 for r in range(1, 6)}
+            for r, var in self.var_watch_row_min.items():
+                var.set(watch_min_loaded.get(r, 0))
             self.var_watch_boss_only.set(bool(safe_c.get("watch_damage_boss_only", False)))
             self.var_dmg_require_low_detail.set(bool(safe_c.get("battle_damage_require_low_detail", True)))
             self.var_dmg_th.set(float(safe_c.get("battle_cell_damage_threshold", 0.48)))
@@ -2274,16 +2292,14 @@ class EndlessControlCenterApp:
             ignored_slots = self._get_current_ignored_slots()
             replant_cols = sorted(c for c, v in self.var_replant_cols.items() if v.get())
             boss_replant_cols = sorted(c for c, v in self.var_boss_replant_cols.items() if v.get())
-            watch_col_min_map: Dict[str, int] = {}
-            watch_cols: List[int] = []
-            for c, v in sorted(self.var_watch_col_min.items()):
+            watch_row_min_map: Dict[str, int] = {}
+            for r, v in sorted(self.var_watch_row_min.items()):
                 try:
-                    mv = max(0, min(5, int(v.get())))
+                    mv = max(0, min(9, int(v.get())))
                 except (tk.TclError, ValueError):
                     mv = 0
                 if mv >= 1:
-                    watch_col_min_map[str(c)] = mv
-                    watch_cols.append(c)
+                    watch_row_min_map[str(r)] = mv
 
             try:
                 quick_swap_min_lvl = max(1, int(self.var_quick_swap_min_level.get()))
@@ -2350,8 +2366,7 @@ class EndlessControlCenterApp:
                     "restart_on_mower_loss": bool(self.var_restart_on_mower.get()),
                     "lawnmower_match_threshold": float(self.var_mower_th.get()),
                     "mower_confirm_frames": max(1, int(self.var_mower_frames.get())),
-                    "watch_damage_columns": watch_cols,
-                    "watch_column_min_alive": watch_col_min_map,
+                    "watch_row_min_alive": watch_row_min_map,
                     "watch_damage_boss_only": bool(self.var_watch_boss_only.get()),
                     "battle_damage_require_low_detail": bool(self.var_dmg_require_low_detail.get()),
                     "battle_cell_damage_threshold": float(self.var_dmg_th.get()),
@@ -2474,11 +2489,11 @@ class EndlessControlCenterApp:
         tracked_vars.append(self.var_boss_replant_cols_on)
         tracked_vars.extend(self.var_boss_replant_cols.values())
         tracked_vars.append(self.var_watch_boss_only)
-        tracked_vars.extend(self.var_watch_col_min.values())
+        tracked_vars.extend(self.var_watch_row_min.values())
         for var in tracked_vars:
             var.trace_add("write", self._schedule_auto_apply)
-        # 监控列最少存活数手工键盘改完数字时也即时刷新左图列标题 🛡N 徽章
-        for var in self.var_watch_col_min.values():
+        # 监控行最少存活数手工键盘改完数字时也即时刷新左图行首 🛡N 徽章
+        for var in self.var_watch_row_min.values():
             var.trace_add("write", lambda *_a: (not self._loading_ui) and self._redraw_canvas())
         # 同步顶部【二倍速开关】按钮与【补阵与安全】勾选框外观一致
         self.var_auto_speed.trace_add("write", lambda *_a: self._refresh_speed_toggle_button())
@@ -2739,7 +2754,7 @@ class EndlessControlCenterApp:
             btn.config(bg="#5D4037" if active else "#37474F", text=f"免{s}✓" if active else f"免{s}")
 
     def _redraw_canvas(self) -> None:
-        """重绘复用底图、卡槽标记、5×9 阵型绑定、喂豆格、场上换植物标记与监控列高亮。"""
+        """重绘复用底图、卡槽标记、5×9 阵型绑定、喂豆格、场上换植物标记与行首存活重开标注。"""
         self.canvas.delete("all")
         if self._canvas_photo is not None:
             self.canvas.create_image(0, 0, anchor="nw", image=self._canvas_photo)
@@ -2753,15 +2768,14 @@ class EndlessControlCenterApp:
         empty_set = {(int(p[0]), int(p[1])) for p in snap.empty_cells if len(p) >= 2}
         norm_feed_set = {(int(p[0]), int(p[1])) for p in snap.normal_feed_cells if len(p) >= 2}
         use_boss_for_norm = bool(self.var_norm_use_boss_cells.get())
-        watch_col_min_0: Dict[int, int] = {}
-        for c, v in self.var_watch_col_min.items():
+        watch_row_min_0: Dict[int, int] = {}
+        for r, v in self.var_watch_row_min.items():
             try:
-                mv = max(0, min(5, int(v.get())))
+                mv = max(0, min(9, int(v.get())))
             except (tk.TclError, ValueError):
                 mv = 0
             if mv >= 1:
-                watch_col_min_0[c - 1] = mv
-        watch_cols = set(watch_col_min_0.keys())
+                watch_row_min_0[r - 1] = mv
         replant_cols = {c - 1 for c, v in self.var_replant_cols.items() if v.get()}
         boss_replant_cols = (
             {c - 1 for c, v in self.var_boss_replant_cols.items() if v.get()}
@@ -2794,16 +2808,13 @@ class EndlessControlCenterApp:
                 font=("Microsoft YaHei UI", 8, "bold"),
             )
 
-        # 2. 绘制列号提示（标出后排监控列、普通关补阵列与 Boss 专属补阵列 B）
+        # 2. 绘制列号提示（标出普通关补阵列与 Boss 专属补阵列 B）
         for col in range(9):
             top_rect = self.profile.get_cell_rect(0, col)
             cx = (top_rect.x1 + top_rect.x2) * 0.5 * sc
             cy = max(10, top_rect.y1 * sc - 9)
             col_tag = f"{col + 1}列"
             col_fg = "#B0BEC5"
-            if col in watch_cols:
-                col_tag += f"🛡{watch_col_min_0[col]}"
-                col_fg = "#4FC3F7"
             if col in replant_cols:
                 col_tag += "补"
                 col_fg = "#A5D6A7"
@@ -2811,6 +2822,29 @@ class EndlessControlCenterApp:
                 col_tag += "B"
                 col_fg = "#FFD54F"
             self.canvas.create_text(cx, cy, text=col_tag, fill=col_fg, font=("Microsoft YaHei UI", 8, "bold"))
+
+        # 2.5 绘制行首提示（标出 1~5 行按行存活重开阈值 🛡N 与行首高亮竖条）
+        for r in range(5):
+            left_rect = self.profile.get_cell_rect(r, 0)
+            lx = max(32, left_rect.x1 * sc - 5)
+            ly = (left_rect.y1 + left_rect.y2) * 0.5 * sc
+            if r in watch_row_min_0:
+                row_tag = f"{r + 1}行🛡{watch_row_min_0[r]}"
+                row_fg = "#4FC3F7"
+                self.canvas.create_line(
+                    left_rect.x1 * sc - 2,
+                    left_rect.y1 * sc + 3,
+                    left_rect.x1 * sc - 2,
+                    left_rect.y2 * sc - 3,
+                    fill="#29B6F6",
+                    width=3,
+                )
+            else:
+                row_tag = f"{r + 1}行"
+                row_fg = "#90A4AE"
+            row_font = ("Microsoft YaHei UI", 8, "bold")
+            self.canvas.create_text(lx + 1, ly + 1, text=row_tag, anchor="e", fill="#000000", font=row_font)
+            self.canvas.create_text(lx, ly, text=row_tag, anchor="e", fill=row_fg, font=row_font)
 
         # 3. 绘制 5×9 草坪网格与每个格子的叠加信息
         for r in range(5):
@@ -2828,8 +2862,6 @@ class EndlessControlCenterApp:
                     outline, width = "#FF4081", 2
                 elif spec is not None and spec.boss_feed_target:
                     outline, width = "#FFB300", 2
-                elif c in watch_cols:
-                    outline, width = "#29B6F6", 2
                 elif spec is not None and spec.slot_indices:
                     outline, width = "#66BB6A", 1
                 else:

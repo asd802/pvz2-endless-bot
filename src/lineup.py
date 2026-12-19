@@ -1039,24 +1039,24 @@ class LineupManager:
             return str(out_path)
         return ""
 
-    def count_monitored_cells_by_column(
+    def count_monitored_cells_by_row(
         self,
-        columns_1based: List[int],
+        rows_1based: List[int],
         skip_cells: Optional[set] = None,
     ) -> Dict[int, int]:
-        """统计指定列（1~9）当前参与战斗受损检测的有效植物格总数（与 detect_damaged_cells_in_columns 口径严格一致）。"""
+        """统计指定行（1~5）当前参与战斗受损检测的有效植物格总数（与 detect_damaged_cells_in_rows 口径严格一致）。"""
         counts: Dict[int, int] = {}
-        if self.snapshot is None or not columns_1based:
+        if self.snapshot is None or not rows_1based:
             return counts
 
-        target_cols = {int(c) - 1 for c in columns_1based if 1 <= int(c) <= 9}
-        if not target_cols:
+        target_rows = {int(r) - 1 for r in rows_1based if 1 <= int(r) <= 5}
+        if not target_rows:
             return counts
 
         ignored_slots = self._get_ignored_replant_slots()
         skipped = skip_cells or set()
         for key_str, spec in self.snapshot.cells.items():
-            if not spec.monitored or spec.col not in target_cols:
+            if not spec.monitored or spec.row not in target_rows:
                 continue
             if (spec.row, spec.col) in skipped:
                 continue
@@ -1065,26 +1065,26 @@ class LineupManager:
                 continue
             if key_str not in self._cell_patches:
                 continue
-            col_1b = spec.col + 1
-            counts[col_1b] = counts.get(col_1b, 0) + 1
+            row_1b = spec.row + 1
+            counts[row_1b] = counts.get(row_1b, 0) + 1
         return counts
 
-    def detect_damaged_cells_in_columns(
+    def detect_damaged_cells_in_rows(
         self,
         frame: np.ndarray,
-        columns_1based: List[int],
+        rows_1based: List[int],
         damage_threshold: Optional[float] = None,
     ) -> List[MissingCell]:
-        """在战斗进行中巡检指定列（1~9）的受监控植物是否受损或缺失。
+        """在战斗进行中巡检指定行（1~5）的受监控植物是否受损或缺失。
 
-        采用与基准植物图的综合相似度对比，并叠加空草坪相似度双重校验，
-        默认阈值略低于局间静态检测以容忍战斗中的子弹与攻击动画干扰。
+        采用与基准植物图的综合相似度对比，并叠加空草坪相似度与低纹理双重校验，
+        同步支持纤细/小体型植物被炸空检测，并过滤开火与紫瓷砖特效误报。
         """
-        if self.snapshot is None or not columns_1based:
+        if self.snapshot is None or not rows_1based:
             return []
 
-        target_cols = {int(c) - 1 for c in columns_1based if 1 <= int(c) <= 9}
-        if not target_cols:
+        target_rows = {int(r) - 1 for r in rows_1based if 1 <= int(r) <= 5}
+        if not target_rows:
             return []
 
         dmg_th = (
@@ -1099,9 +1099,9 @@ class LineupManager:
         damaged: List[MissingCell] = []
 
         for key_str, spec in self.snapshot.cells.items():
-            if not spec.monitored or spec.col not in target_cols:
+            if not spec.monitored or spec.row not in target_rows:
                 continue
-            # 跳过纯忽略补种卡槽（如底层瓷砖萝卜），避免瓷砖特效触发后排重开误报
+            # 跳过纯忽略补种卡槽（如底层瓷砖萝卜），避免瓷砖特效触发误报重开
             if spec.slot_indices and not [s for s in spec.slot_indices if s not in ignored_slots]:
                 continue
             ref_patch = self._cell_patches.get(key_str)
@@ -1115,8 +1115,7 @@ class LineupManager:
 
             if require_low_detail:
                 # 结合中心边缘纹理能量比过滤开火/紫瓷砖/大招光效导致的单纯色彩掉分，真正被啃空才会低纹理
-                # 同步纳入纤细/小体型植物（如卡槽#6 暗影豌豆等沙地占比高植物）被吃空/炸空判据：
-                # 第 90 关实测被炸空时 sim 仍可达 0.62~0.74，但 empty_sim 飙升至 0.83~0.89 且 det 暴跌至 0.17~0.26
+                # 同步纳入纤细/小体型植物（如卡槽#6 暗影豌豆等沙地占比高植物）被吃空/炸空判据
                 slender_or_bare_empty = (
                     baseline_sim < 0.88
                     and detail_ratio <= min(empty_detail_max, 0.42)
