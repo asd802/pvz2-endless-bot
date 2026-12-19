@@ -212,8 +212,9 @@ class EndlessBot:
         # 喂豆下次允许尝试时间戳与各喂豆格连续失败次数（用于区分成功冷却与失败快速重试/补种被吃目标）
         self._next_feed_try_at: float = 0.0
         self._feed_cell_fail_counts: Dict[Tuple[int, int], int] = {}
-        # 本关场上换植物重试计数及最近一次动作时间戳（用于单拍互斥，绝不与喂豆/补阵/补豆混在同一拍）
+        # 本关场上换植物重试计数、冷却等待起算时间戳及最近一次动作时间戳（用于单拍互斥，绝不与喂豆/补阵/补豆混在同一拍）
         self._cell_swap_attempts_for_level: int = 0
+        self._cell_swap_cooldown_wait_since: float = 0.0
         self._last_cell_swap_action_at: float = 0.0
         self._last_feed_action_at: float = 0.0
         # 下一次允许尝试种能量花的最早时间戳（成功种下用全冷却保护，失败按指数退避防止冷却期刷屏）
@@ -292,6 +293,7 @@ class EndlessBot:
         self._next_feed_try_at = 0.0
         self._feed_cell_fail_counts.clear()
         self._cell_swap_attempts_for_level = 0
+        self._cell_swap_cooldown_wait_since = 0.0
         self._last_cell_swap_action_at = 0.0
         self._last_feed_action_at = 0.0
         self._last_pf_diag_log_at = 0.0
@@ -1068,11 +1070,11 @@ class EndlessBot:
         return bool(work_items)
 
     def _run_cell_swaps(self, frame: np.ndarray, in_battle: bool = True, max_items: int = 0) -> np.ndarray:
-        """在关卡开局执行「场上自动换植物」任务（优先换 [豆] 喂豆格），切回普通关时自动还原原植物。
+        """在关卡开局快速执行全部「场上自动换植物」任务（[豆]喂豆格排首位，随后立刻极速换完其余格再喂豆）。
 
-        - max_items=0（默认，普通关/静态布阵）：本轮按序换完所有待执行格子；
-        - max_items>0（Boss 关战斗中传 1）：本拍最多换完 max_items 格即交还主循环，让监控行/推车安全防线
-          与 Boss 优先喂豆能在换植物间隙第一时间介入，彻底避免换 5 格耗时 17 秒期间被僵王清场。
+        - 复用 `adb.tap_batch` 单通道合并「铲子→旧格→卡槽→新格」4 次点击并改用 `screencap_fast`，
+          单格换植物耗时从 ~4s 压缩至 ~1.1s，5 格整列约 5~6s 内一口气全部换完；
+        - 若目标卡槽仍在冷却超过 2.5s，先让出本拍让安全监控（按行重开/小推车）介入，下拍继续补换且不消耗失败计数。
         """
         if self.world_cfg is None or not self.world_cfg.cell_swaps:
             return frame
@@ -1104,7 +1106,17 @@ class EndlessBot:
             self._cell_swaps_done_for_level = self.current_level
             return frame
 
-        has_shovel = self.matcher.has_template("btn_shovel") or ("shovel" in self.profile.buttons)
+        # 步骤 0：预先定位一次铲子按钮坐标，整批连续铲换复用该坐标（免去每格重复匹配模板）
+        shovel_pt: Optional[Tuple[int, int]] = None
+        if self.matcher.has_template("btn_shovel"):
+            sh_hit = self.matcher.match(frame, "btn_shovel")
+            if sh_hit is not None:
+                shovel_pt = (sh_hit.cx, sh_hit.cy)
+        if shovel_pt is None and "shovel" in self.profile.buttons:
+            sp = self.profile.buttons["shovel"]
+            shovel_pt = (int(sp.x), int(sp.y))
+        has_shovel = shovel_pt is not None
+
         latest = frame
         min_sat = float(self.lineup_cfg.get("slot_ready_min_saturation", 45.0))
         min_val = float(self.lineup_cfg.get("slot_ready_min_brightness", 65.0))
@@ -1113,18 +1125,18 @@ class EndlessBot:
         aborted_by_level_end = False
         executed_count = 0
         paused_by_budget = False
+        paused_by_cooldown = False
+        burst_started_at = time.time()
 
         order_desc = " -> ".join(
             f"({t.row + 1}行{t.col + 1}列:{'复' if m == 'restore' else '换'}#{ds if ds > 0 else '空'})"
             for m, t, ds in work_items
         )
-        budget_note = f" [本拍限换 {max_items} 格，方便穿插安全检测与喂豆]" if max_items > 0 and len(work_items) > max_items else ""
         logger.info(
-            "第 %d 关 (%s) 开始顺序执行 %d 项场上换植物（[豆]格优先）%s：%s",
+            "第 %d 关 (%s) 开始极速顺序执行 %d 项场上换植物（[豆]格优先，全部换完后再喂豆）：%s",
             self.current_level,
             "Boss关" if self.is_boss_level else "普通关",
             len(work_items),
-            budget_note,
             order_desc,
         )
 
@@ -1196,8 +1208,8 @@ class EndlessBot:
                         task.restore_boss_feed = True
                         changed_any = True
 
-            # 步骤 2：若需改种/恢复新植物，先等待目标卡槽就绪（未就绪绝不提前铲旧植物）
-            # Boss 关单拍穿插模式 (max_items > 0) 缩短单次等待至 3.5s，避免久等阻塞安全监控
+            # 步骤 2：若需改种/恢复新植物，先确认目标卡槽就绪（未就绪绝不提前铲旧植物）
+            # 战斗中单次最多等 2.5s 冷却；若仍冷却中则先让出本拍跑安全防线，不计入失败上限（持续超时 45s 才放弃防死锁）
             action_tag = "普通关自动恢复原植物" if mode == "restore" else "场上换植物"
             slot_rect = None
             if desired_slot > 0:
@@ -1206,11 +1218,11 @@ class EndlessBot:
                     continue
                 slot_rect = self.profile.get_seed_slot_rect(desired_slot)
                 ready = is_seed_slot_ready(latest, slot_rect, min_sat, min_val)
-                wait_sec = 3.5 if (in_battle and max_items > 0) else 15.0
+                wait_sec = 2.5 if in_battle else 12.0
                 wait_deadline = time.time() + wait_sec
                 while not ready and time.time() < wait_deadline and not self._is_stopped():
-                    time.sleep(0.8 if max_items > 0 else 1.0)
-                    latest = self.adb.screencap()
+                    time.sleep(0.45 if in_battle else 0.8)
+                    latest = self.adb.screencap_fast()
                     if in_battle and self._is_level_ending_or_not_battle(latest):
                         aborted_by_level_end = True
                         break
@@ -1219,17 +1231,30 @@ class EndlessBot:
                     logger.info("第 %d 关等待换植物卡槽冷却时检测到关卡结束/失败，立即中止", self.current_level)
                     break
                 if not ready:
+                    now_cd = time.time()
+                    if self._cell_swap_cooldown_wait_since <= 0:
+                        self._cell_swap_cooldown_wait_since = now_cd
+                    waited_total = now_cd - self._cell_swap_cooldown_wait_since
+                    if in_battle and waited_total < 45.0:
+                        paused_by_cooldown = True
+                        logger.info(
+                            "%s (%d行%d列 -> 卡槽#%d) 等待卡槽冷却中（已等 %.1fs/45s），先交还安全监测，下拍继续换完再喂豆",
+                            action_tag,
+                            task.row + 1,
+                            task.col + 1,
+                            desired_slot,
+                            waited_total,
+                        )
+                        break
                     incomplete_count += 1
                     logger.warning(
-                        "%s (%d行%d列 -> 卡槽#%d) 卡槽冷却/阳光不足，暂留待下拍补换",
+                        "%s (%d行%d列 -> 卡槽#%d) 卡槽持续冷却/阳光不足超过 %.0fs，跳过本项",
                         action_tag,
                         task.row + 1,
                         task.col + 1,
                         desired_slot,
+                        waited_total,
                     )
-                    if max_items > 0:
-                        # Boss 关穿插模式遇到优先格冷却时立即让出本拍，下拍继续优先处理该 [豆] 格并保持每拍安全监测
-                        break
                     continue
 
             # 步骤 3：判断是否需要先点铲子（目标为空地时必铲；目标为种新植物但当前格原本为空地时直接种，避免空地空点铲子）
@@ -1243,8 +1268,9 @@ class EndlessBot:
             cell_rect = self.profile.get_cell_rect(task.row, task.col)
             before_patch = crop_rect(latest, cell_rect) if (in_battle and desired_slot > 0) else None
             cx, cy = cell_rect.center
+            tap_pts: List[Tuple[int, int]] = []
             if need_shovel:
-                if not has_shovel:
+                if not has_shovel or shovel_pt is None:
                     if not self._warned_no_shovel:
                         self._warned_no_shovel = True
                         logger.warning(
@@ -1253,26 +1279,27 @@ class EndlessBot:
                             action_tag,
                         )
                     break
-                if not self._tap_template_or_fallback(latest, ["btn_shovel"], "shovel"):
-                    incomplete_count += 1
-                    logger.warning("未能点击铲子按钮，中止本次%s", action_tag)
-                    break
-                self._last_cell_swap_action_at = time.time()
-                time.sleep(0.25)
-                self.adb.tap(cx, cy, delay=False)
-                time.sleep(0.45)
+                tap_pts.append(shovel_pt)
+                tap_pts.append((cx, cy))
 
-            # 步骤 4：若 desired_slot > 0，选中目标卡槽并种到该格
             if desired_slot > 0:
                 sx, sy = self.profile.get_seed_slot_rect(desired_slot).center
-                self._last_cell_swap_action_at = time.time()
-                self.adb.tap(sx, sy, delay=False)
-                time.sleep(0.22)
-                self.adb.tap(cx, cy, delay=False)
-                time.sleep(0.65)
+                tap_pts.append((sx, sy))
+                tap_pts.append((cx, cy))
 
-            # 步骤 5：截屏校验换植物是否真实生效（拦截开局过场动画吞掉铲子/种卡点击导致未换植物就提前喂豆）
-            latest = self.adb.screencap()
+            # 步骤 4：单通道极速连点执行「铲旧 + 改种」（单格仅发起 1 次 adb shell，耗时压至 ~0.75s）
+            self._last_cell_swap_action_at = time.time()
+            if hasattr(self.adb, "tap_batch"):
+                self.adb.tap_batch(tap_pts, jitter=1)
+            else:
+                for p_idx, (px, py) in enumerate(tap_pts):
+                    self.adb.tap(px, py, delay=False)
+                    if p_idx < len(tap_pts) - 1:
+                        time.sleep(0.10)
+            time.sleep(0.28)
+
+            # 步骤 5：极速截屏校验换植物是否真实生效（拦截开局过场动画吞点击导致未换植物就提前喂豆）
+            latest = self.adb.screencap_fast()
             if in_battle and self._is_level_ending_or_not_battle(latest):
                 aborted_by_level_end = True
                 logger.info("第 %d 关换植物后检测到关卡已结束/失败，跳过异常帧基准更新", self.current_level)
@@ -1301,13 +1328,11 @@ class EndlessBot:
                         desired_slot,
                         same_sim,
                     )
-                    if max_items > 0:
-                        break
-                    continue
+                    break
 
             if desired_slot > 0:
                 logger.info(
-                    "第 %d 关%s完成：(%d行%d列) %s改种卡槽 #%d",
+                    "第 %d 关极速%s完成：(%d行%d列) %s改种卡槽 #%d",
                     self.current_level,
                     action_tag,
                     task.row + 1,
@@ -1317,7 +1342,7 @@ class EndlessBot:
                 )
             else:
                 logger.info(
-                    "第 %d 关%s完成：(%d行%d列) 已铲除腾空",
+                    "第 %d 关极速%s完成：(%d行%d列) 已铲除腾空",
                     self.current_level,
                     action_tag,
                     task.row + 1,
@@ -1325,6 +1350,8 @@ class EndlessBot:
                 )
 
             self._battle_row_damage_hits.pop(task.row + 1, None)
+            self._cell_swap_attempts_for_level = 0
+            self._cell_swap_cooldown_wait_since = 0.0
             if mode == "swap":
                 is_temp_boss_empty = (task.trigger == "boss" and task.restore_on_other_level and desired_slot == 0)
                 self.lineup_manager.update_single_cell_after_swap(
@@ -1358,27 +1385,35 @@ class EndlessBot:
                 self._warned_missing_restore_slot_cells.discard((task.row, task.col))
             changed_any = True
             executed_count += 1
-            # 若启用了单拍限额（Boss 关每次换 1 格）且后续仍有待换格子，立即让出本拍给安全防线与优先喂豆
             if max_items > 0 and executed_count >= max_items and idx_item < len(work_items) - 1:
                 paused_by_budget = True
-                logger.info(
-                    "第 %d 关本拍已完成 %d 格换植物，剩余 %d 格留待下拍冷却间隙继续（优先交回安全监测与喂豆）",
-                    self.current_level,
-                    executed_count,
-                    len(work_items) - idx_item - 1,
-                )
                 break
 
-        if not paused_by_budget:
-            self._cell_swap_attempts_for_level += 1
-            # Boss 关若有 [豆] 格尚未换完，给予更充足的重试轮数（6 轮），避免过场吞点击或短暂冷却就放弃换植物
+        if executed_count > 0:
+            logger.info(
+                "第 %d 关极速换植物本轮完成 %d/%d 格（总耗时 %.2fs）%s",
+                self.current_level,
+                executed_count,
+                len(work_items),
+                time.time() - burst_started_at,
+                "，全部换完即将进入喂豆" if (not paused_by_budget and not paused_by_cooldown and incomplete_count == 0) else "",
+            )
+
+        if not paused_by_budget and not paused_by_cooldown:
+            if incomplete_count > 0:
+                self._cell_swap_attempts_for_level += 1
             max_swap_attempts = 6 if (self.is_boss_level and incomplete_count > 0) else 3
             if (not aborted_by_level_end) and (
                 incomplete_count == 0 or not has_shovel or self._cell_swap_attempts_for_level >= max_swap_attempts
             ):
                 self._cell_swaps_done_for_level = self.current_level
                 if incomplete_count > 0:
-                    logger.warning("第 %d 关场上换植物已达最大重试轮数(%d)，仍有 %d 项未完成，已放行后续战斗流程", self.current_level, max_swap_attempts, incomplete_count)
+                    logger.warning(
+                        "第 %d 关场上换植物已达最大重试轮数(%d)，仍有 %d 项未完成，已放行后续战斗流程",
+                        self.current_level,
+                        max_swap_attempts,
+                        incomplete_count,
+                    )
 
         if changed_any:
             if self.lineup_manager.snapshot is not None:
@@ -1987,19 +2022,16 @@ class EndlessBot:
                 )
             return False
 
-        # 纵深防御硬锁：Boss 关若某 [豆] 喂豆格仍有待执行的场上换植物任务，绝不允许先给旧植物喂豆
+        # 纵深防御硬锁：Boss 关只要还有任意待执行的场上换植物任务，严禁提前喂豆，必须全部极速换完后再喂豆
         if self.is_boss_level and self.world_cfg is not None and self.world_cfg.cell_swaps and self._cell_swaps_done_for_level != self.current_level:
             pending_items_now, _ = self._get_cell_swap_work_items(emit_warnings=False)
-            pending_swap_set = {(t.row, t.col) for _, t, _ in pending_items_now}
-            blocked_feed_cells = [cell for cell in feed_cells if cell in pending_swap_set]
-            if blocked_feed_cells:
-                feed_cells = [cell for cell in feed_cells if cell not in pending_swap_set]
-                if not feed_cells:
-                    logger.info(
-                        "Boss 关喂豆格 %s 尚未完成场上换植物，本拍严禁提前喂豆，优先让路先换植物",
-                        [(r + 1, c + 1) for r, c in blocked_feed_cells],
-                    )
-                    return False
+            if pending_items_now:
+                logger.info(
+                    "Boss 关仍有 %d 项待换植物 %s 未完成，本拍严禁提前喂豆，优先极速换完再喂豆",
+                    len(pending_items_now),
+                    [(t.row + 1, t.col + 1) for _, t, _ in pending_items_now],
+                )
+                return False
 
         if not self.profile.plant_food_rects:
             if not self._warned_no_pf_rects:
@@ -3799,7 +3831,6 @@ class EndlessBot:
         pending_swap_cells = {(t.row, t.col) for _, t, _ in pending_work_items}
         snap_now = self.lineup_manager.snapshot
         boss_feed_cells_now = set(snap_now.get_boss_feed_cells()) if (snap_now is not None and self.is_boss_level) else set()
-        pending_feed_swaps = bool(pending_swap_cells & boss_feed_cells_now)
 
         # 安全防线 2.1：小推车基线锁定（Boss 关满 3.5s 且二倍速就绪即尽早锁定，绝不死等补阵完成才开启推车保护）
         mower_lock_delay = min(start_replant_delay, 3.5) if self.is_boss_level else start_replant_delay
@@ -3968,12 +3999,12 @@ class EndlessBot:
                     )
 
         # 步骤 3（严格有序 + 单拍互斥动作阶段机）：
-        # Boss 关黄金节奏：A0 先换 [豆] 喂豆格(1格) -> B 立刻喂豆打断僵王 -> A1 喂豆冷却空档逐格换完其余格 -> C 补阵 -> D 常规喂豆 -> E 能量花补豆
+        # Boss 关黄金节奏：A 先极速全量换完所有待换植物（[豆]格排首位，tap_batch 单格~1.1s，5格约5~6s一口气换完）-> B 立刻喂豆满火力控 Boss -> C 补阵 -> D 常规喂豆 -> E 能量花补豆
         # 凡本拍执行了任一实际点击动作，立即结束本拍，下拍先跑步骤 2 安全防线再用全新画面推进，绝不混跑、不留安全盲区！
         tick_action_ts = time.time()
         boss_feed_delay = float(self.boss_cfg.get("boss_feed_start_delay_sec", 2.0))
         if self.is_boss_level:
-            # Boss 关一旦真正确认 HUD 就绪（2x 开启成功，或 Boss 1x 模式已检出加速键/切回 1x），即可按 boss_feed_delay 立刻先换 [豆] 格
+            # Boss 关一旦真正确认 HUD 就绪（2x 开启成功，或 Boss 1x 模式已检出加速键/切回 1x），即可按 boss_feed_delay 立刻开始极速铲换
             hud_confirmed_now = self._speed_up_really_confirmed or ((not auto_speed) and self._battle_hud_ready_at > 0)
             swap_delay = min(
                 start_replant_delay,
@@ -3982,25 +4013,23 @@ class EndlessBot:
         else:
             swap_delay = start_replant_delay
 
-        # 阶段 A0（最高动作优先）：Boss 关若存在待换的 [豆] 喂豆目标格，必须先换好 [豆] 格（限 1 格即结束本拍，下拍立刻先喂第 1 口豆！）
-        if pending_feed_swaps:
+        # 阶段 A（最高动作优先）：进关先按序极速换完全部待换植物（[豆]喂豆格最先换，其余格紧随其后一气呵成），全部换完后下一拍立刻开始喂豆！
+        if pending_swaps_now:
             if not speed_ready:
                 return True
             if now - self._battle_started_at < swap_delay:
                 return True
             if self._ensure_visual_baselines(latest_frame):
                 self._replanted_for_level = self.current_level
-            latest_frame = self._run_cell_swaps(latest_frame, in_battle=True, max_items=1)
+            latest_frame = self._run_cell_swaps(latest_frame, in_battle=True, max_items=0)
             return True
 
-        # 阶段 B（[豆]格换完后立刻压制僵王）：若开启「Boss 关优先先喂豆」，立即给刚换好的 [豆] 格喂豆打断僵王；
-        # 喂豆进入 4.5s 冷却空档时自动放行给阶段 A1 逐格换完剩余植物，实现“边控 Boss 边换阵，每拍必跑安全监测”
+        # 阶段 B（全部待换植物换完后满火力压制僵王）：若开启「Boss 关优先先喂豆」，立刻喂豆控 Boss
         boss_feed_first = bool(self.boss_cfg.get("boss_feed_first", True))
         if speed_ready and self.is_boss_level and boss_feed_first:
             need_yield_for_replant = (
                 lineup_enabled
                 and (not start_scan_done)
-                and (not pending_swaps_now)
                 and (now - self._battle_started_at >= start_replant_delay)
                 and (self._boss_feeds_this_level >= 1)
             )
@@ -4015,20 +4044,6 @@ class EndlessBot:
                         )
                 if fed_early or self._last_feed_action_at >= tick_action_ts:
                     return True
-
-        # 阶段 A1（喂豆冷却间隙 / 普通关恢复全部原植物）：执行剩余待换植物任务
-        if pending_swaps_now:
-            if not speed_ready:
-                return True
-            if now - self._battle_started_at < swap_delay:
-                return True
-            if self._ensure_visual_baselines(latest_frame):
-                self._replanted_for_level = self.current_level
-            # Boss 关每拍换 1 格穿插喂豆与安全巡检；普通关一次按序换完快速恢复满阵
-            latest_frame = self._run_cell_swaps(
-                latest_frame, in_battle=True, max_items=(1 if self.is_boss_level else 0)
-            )
-            return True
 
         # 阶段 C：开局单次视觉基线补齐、开局被吃空位巡检与非阻塞冷却队列推进
         replant_acted = False
