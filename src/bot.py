@@ -233,16 +233,20 @@ class EndlessBot:
         self._power_lily_dynamic_min_val: Dict[int, float] = {}
         # 最近一次检测到的可用豆数（用于 GUI 状态栏展示）
         self._last_pf_count: int = 0
-        # 本关二倍速确认开启的时间戳与尝试次数（先开二倍速再检豆补花，防止开局过场误判满豆为缺豆）
+        # 本关二倍速确认开启的时间戳、真正确认标志（区别于超时放行）与尝试次数（先开二倍速再检豆补花，防止开局过场误判满豆为缺豆）
         self._speed_up_confirmed_at: float = 0.0
+        self._speed_up_really_confirmed: bool = False
         self._speed_up_attempts: int = 0
+        # 本关开局过场结束、战斗 HUD 真正就绪的时间戳（供开局右侧旗子按真实开战时刻计时，避免在过场里提前盲点）
+        self._battle_hud_ready_at: float = 0.0
         # 是否已提示过缺少 btn_speed_on 模板（关闭二倍速主动切回 1 倍速或临时切 1x 时需要）
         self._warned_no_speed_on_tpl: bool = False
         # 记忆最近一次匹配到的变速按钮中心坐标 (cx, cy)，无 btn_speed_on 模板时也能复用坐标+校验 btn_speed_off 切回 1x（跨关保留）
         self._speed_btn_pt: Optional[Tuple[int, int]] = None
-        # 本关是否已点击过开局右侧旗子、本关尝试次数与缺标定一次性提醒标志
+        # 本关是否已点击过开局右侧旗子、本关尝试次数、下次补点最早时间与缺标定一次性提醒标志
         self._right_flag_clicked_for_level: int = -1
         self._right_flag_attempts: int = 0
+        self._next_right_flag_try_at: float = 0.0
         self._warned_no_right_flag: bool = False
         # 非战斗 UNKNOWN 画面 OCR 兜底识别节流时间戳（战斗中不触发，零性能影响）
         self._last_state_ocr_at: float = 0.0
@@ -290,8 +294,12 @@ class EndlessBot:
         self._logged_pf_status_this_level = False
         self._last_lily_wait_log_at = 0.0
         self._speed_up_confirmed_at = 0.0
+        self._speed_up_really_confirmed = False
         self._speed_up_attempts = 0
+        self._battle_hud_ready_at = 0.0
+        self._right_flag_clicked_for_level = -1
         self._right_flag_attempts = 0
+        self._next_right_flag_try_at = 0.0
         self._boss_swapped_cells_this_level.clear()
 
     def _is_stopped(self) -> bool:
@@ -3247,9 +3255,13 @@ class EndlessBot:
             self._cell_swaps_done_for_level = -1
             self._cell_swap_attempts_for_level = 0
 
-        # 步骤 1.2：进战第一时间优先开启二倍速（先开二倍速，待加速切换成功且底部豆槽稳定后再检测豆子与补花）
+        # 步骤 1.2：进战第一时间等待开局过场结束并优先开启二倍速
+        # 关键防抢跑保护：开局播“准备/安放/植物”过场时右上角会先出现 btn_pause，此时加速键与右侧旗子均尚未出现；
+        # 即使未截取 btn_speed_on 模板，也不能在第 0 秒把“暂未看到 btn_speed_off”误判为“已开二倍速”，
+        # 必须等待实际点掉 btn_speed_off，或等满过场超时窗口(6.5s)再放行，根治过场期提前点空旗子/喂豆/换植物。
         auto_speed = bool(self.bot_cfg.get("auto_speed_up", True))
         speed_ready = True
+        hud_wait_timeout_sec = 6.5
         if auto_speed and self.matcher.has_template("btn_speed_off"):
             speed_off = self.matcher.match(latest_frame, "btn_speed_off")
             if speed_off is not None:
@@ -3261,17 +3273,34 @@ class EndlessBot:
                     time.sleep(0.4)
                     latest_frame = self.adb.screencap()
                     if self.matcher.match(latest_frame, "btn_speed_off") is None:
-                        if self._speed_up_confirmed_at <= 0:
-                            self._speed_up_confirmed_at = time.time()
-                            logger.info("二倍速已确认开启，待底部豆槽稳定后开始检测能量豆")
+                        was_really_confirmed = self._speed_up_really_confirmed
+                        ts_confirmed = time.time()
+                        self._speed_up_really_confirmed = True
                         self._speed_up_attempts = 0
                         speed_ready = True
+                        # 本关首次真正切换二倍速成功：锁定真实 HUD 就绪与豆槽稳定基准时间
+                        if not was_really_confirmed:
+                            self._speed_up_confirmed_at = ts_confirmed
+                            self._battle_hud_ready_at = ts_confirmed
+                            # 若先前因过场超时提前误点过右侧旗子且仍在开局 18s 内，重置标记以便在真正开战后补点
+                            if ts_confirmed - self._battle_started_at <= 18.0:
+                                if self._right_flag_clicked_for_level == self.current_level:
+                                    logger.info(
+                                        "第 %d 关：首次确认二倍速开启（过场刚结束），重置过场期右侧旗子标记以便重新点击",
+                                        self.current_level,
+                                    )
+                                self._right_flag_clicked_for_level = -1
+                                self._right_flag_attempts = 0
+                                self._next_right_flag_try_at = 0.0
+                            logger.info("二倍速已确认开启，战斗 HUD 已就绪（待底部豆槽稳定后开始检测能量豆）")
                     else:
                         speed_ready = False
                         logger.debug("点击二倍速后仍显示未加速（疑似仍在开局过场），下拍继续优先开启二倍速")
                 else:
                     if self._speed_up_confirmed_at <= 0:
-                        self._speed_up_confirmed_at = time.time()
+                        ts_fallback = time.time()
+                        self._speed_up_confirmed_at = ts_fallback
+                        self._battle_hud_ready_at = ts_fallback
                         logger.warning("连续 %d 次点击二倍速未切换，已放行后续巡检防卡死", self._speed_up_attempts)
                     speed_ready = True
             else:
@@ -3279,25 +3308,51 @@ class EndlessBot:
                     speed_on_hit = self.matcher.match(latest_frame, "btn_speed_on")
                     if speed_on_hit is not None:
                         self._speed_btn_pt = (speed_on_hit.cx, speed_on_hit.cy)
-                        if self._speed_up_confirmed_at <= 0:
-                            self._speed_up_confirmed_at = time.time()
+                        if not self._speed_up_really_confirmed:
+                            ts_on = time.time()
+                            self._speed_up_really_confirmed = True
+                            self._speed_up_confirmed_at = ts_on
+                            self._battle_hud_ready_at = ts_on
                             logger.info("检测到二倍速已处于开启状态，战斗界面已就绪")
                         self._speed_up_attempts = 0
                         speed_ready = True
-                    elif now - self._battle_started_at >= 6.0:
+                    elif now - self._battle_started_at >= hud_wait_timeout_sec:
                         if self._speed_up_confirmed_at <= 0:
-                            self._speed_up_confirmed_at = time.time()
+                            ts_to = time.time()
+                            self._speed_up_confirmed_at = ts_to
+                            self._battle_hud_ready_at = ts_to
                         speed_ready = True
                     else:
                         speed_ready = False
                 else:
-                    if self._speed_up_confirmed_at <= 0:
-                        self._speed_up_confirmed_at = time.time()
-                    speed_ready = True
+                    # 未截取 btn_speed_on 模板时：必须等本关实际点掉过 btn_speed_off，或等满过场超时窗口才放行
+                    if self._speed_up_really_confirmed:
+                        speed_ready = True
+                    elif now - self._battle_started_at >= hud_wait_timeout_sec:
+                        if self._speed_up_confirmed_at <= 0:
+                            ts_to = time.time()
+                            self._speed_up_confirmed_at = ts_to
+                            self._battle_hud_ready_at = ts_to
+                            logger.info(
+                                "第 %d 关：进战已满 %.1fs 未见未加速图标，判定过场已结束并放行战斗巡检",
+                                self.current_level,
+                                now - self._battle_started_at,
+                            )
+                        speed_ready = True
+                    else:
+                        speed_ready = False
+                        logger.debug(
+                            "第 %d 关：开局过场等待加速键出现 (%.1f/%.1fs)，暂不提前点击右侧旗子/喂豆/换植物",
+                            self.current_level,
+                            now - self._battle_started_at,
+                            hud_wait_timeout_sec,
+                        )
         else:
-            # 二倍速总开关已关闭（1 倍速模式）：若当前正处于二倍速，自动切回 1 倍速（免 btn_speed_on 也可复用记忆坐标）
+            # 二倍速总开关已关闭（1 倍速模式）或未截取 btn_speed_off 模板
             if not auto_speed:
                 slowed_now, latest_frame = self._try_switch_to_1x_speed(latest_frame, "二倍速开关已关闭")
+                if slowed_now and self._battle_hud_ready_at <= 0:
+                    self._battle_hud_ready_at = time.time()
                 if (
                     not slowed_now
                     and not self._warned_no_speed_on_tpl
@@ -3309,17 +3364,41 @@ class EndlessBot:
                     logger.info(
                         "提示：已关闭二倍速（1 倍速模式）；尚未记录加速键坐标（且未截 btn_speed_on），下一关出现未加速图标后将自动记忆，或可在模板工具截取 btn_speed_on。"
                     )
-            if self._speed_up_confirmed_at <= 0:
-                self._speed_up_confirmed_at = self._battle_started_at
+            # 1 倍速模式下若存在 btn_speed_off 模板，用其首次出现作为过场结束、战斗 HUD 就绪信号（超时 6.5s 兜底）
+            if self._battle_hud_ready_at <= 0:
+                if self.matcher.has_template("btn_speed_off"):
+                    speed_off_1x = self.matcher.match(latest_frame, "btn_speed_off")
+                    if speed_off_1x is not None:
+                        self._speed_btn_pt = (speed_off_1x.cx, speed_off_1x.cy)
+                        self._battle_hud_ready_at = time.time()
+                    elif now - self._battle_started_at >= hud_wait_timeout_sec:
+                        self._battle_hud_ready_at = time.time()
+                else:
+                    self._battle_hud_ready_at = self._battle_started_at
+            if self._battle_hud_ready_at > 0:
+                if self._speed_up_confirmed_at <= 0:
+                    self._speed_up_confirmed_at = self._battle_hud_ready_at
+                speed_ready = True
+            else:
+                speed_ready = False
 
-        # 步骤 1.3：开局自动点击右侧旗子（Boss 关无普通波次旗子，仅在确实命中 btn_right_flag 模板时点击，不盲点固定坐标）
+        if auto_speed and speed_ready and self._battle_hud_ready_at <= 0:
+            self._battle_hud_ready_at = (
+                self._speed_up_confirmed_at if self._speed_up_confirmed_at > 0 else time.time()
+            )
+
+        # 步骤 1.3：开局自动点击右侧旗子（等待过场结束 HUD 就绪后按延迟点击；
+        # 优先匹配 btn_right_flag 模板验证消失；无模板时使用 right_flag 固定坐标并在点击后做局部变化校验，防过场点空）
+        hud_ready = speed_ready and (self._battle_hud_ready_at > 0)
         if (
-            speed_ready
+            hud_ready
             and bool(self.bot_cfg.get("click_right_flag_on_start", False))
             and self._right_flag_clicked_for_level != self.current_level
         ):
+            now_flag = time.time()
+            flag_ref_ts = self._battle_hud_ready_at if self._battle_hud_ready_at > 0 else self._battle_started_at
             if self.matcher.has_template("btn_right_flag"):
-                if (now - self._battle_started_at <= 25.0) and self._right_flag_attempts < 3:
+                if (now_flag - flag_ref_ts <= 25.0) and self._right_flag_attempts < 3:
                     flag_hit = self.matcher.match(latest_frame, "btn_right_flag")
                     if flag_hit is not None:
                         self._right_flag_attempts += 1
@@ -3338,19 +3417,75 @@ class EndlessBot:
                             self._right_flag_clicked_for_level = self.current_level
             elif (not self.is_boss_level) and ("right_flag" in self.profile.buttons):
                 flag_delay = max(0.0, float(self.bot_cfg.get("right_flag_delay_sec", 1.5)))
-                if now - self._battle_started_at >= flag_delay:
-                    fpt = self.profile.buttons["right_flag"]
+                elapsed_hud = now_flag - flag_ref_ts
+                # 进度与窗口防误点：波次进度已推进 (>=5%) 或 HUD 就绪已超 18s 说明第一波已出，跳过防止误提前叫下波
+                prog_now: Optional[float] = self._last_stable_progress
+                if prog_now is None and self.profile.progress_bar_rect is not None:
+                    direction = str(self.normal_feed_cfg.get("progress_direction", "right_to_left"))
+                    prog_now = read_level_progress_percent(
+                        latest_frame, self.profile.progress_bar_rect, direction=direction
+                    )
+                if (prog_now is not None and prog_now >= 5.0) or elapsed_hud > 18.0:
                     logger.info(
-                        "第 %d 关：开局点击已标定的右侧旗子坐标 -> (%d, %d) (延迟 %.1fs)",
+                        "第 %d 关：波次已推进或已过开局窗口（进度=%s, HUD就绪%.1fs），跳过开局右侧旗子点击",
+                        self.current_level,
+                        f"{prog_now:.1f}%" if prog_now is not None else "未知",
+                        elapsed_hud,
+                    )
+                    self._right_flag_clicked_for_level = self.current_level
+                elif (
+                    elapsed_hud >= flag_delay
+                    and now_flag >= self._next_right_flag_try_at
+                    and self._right_flag_attempts < 3
+                ):
+                    fpt = self.profile.buttons["right_flag"]
+                    self._right_flag_attempts += 1
+                    # 裁取旗子中心周围 76x76 局部区域，点击前后对比像素均差，确认是否真正点掉了旗子
+                    h_img, w_img = latest_frame.shape[:2]
+                    half_box = 38
+                    flag_roi = Rect(
+                        x1=max(0, fpt.x - half_box),
+                        y1=max(0, fpt.y - half_box),
+                        x2=min(w_img, fpt.x + half_box),
+                        y2=min(h_img, fpt.y + half_box),
+                    )
+                    before_patch = crop_rect(latest_frame, flag_roi)
+                    logger.info(
+                        "第 %d 关：开局点击已标定的右侧旗子坐标 -> (%d, %d) (HUD就绪+%.1fs, 延迟=%.1fs, 第 %d/3 次)",
                         self.current_level,
                         fpt.x,
                         fpt.y,
+                        elapsed_hud,
                         flag_delay,
+                        self._right_flag_attempts,
                     )
                     self.adb.tap(fpt.x, fpt.y, delay=False)
-                    self._right_flag_clicked_for_level = self.current_level
-                    time.sleep(0.25)
+                    time.sleep(0.35)
                     latest_frame = self.adb.screencap_fast()
+                    after_patch = crop_rect(latest_frame, flag_roi)
+                    patch_diff = compute_frame_diff_score(before_patch, after_patch)
+                    if patch_diff >= 8.0 or self._right_flag_attempts >= 3:
+                        if patch_diff >= 8.0:
+                            logger.info(
+                                "第 %d 关：右侧旗子点击已确认生效 (局部画面变化 diff=%.1f >= 8.0)",
+                                self.current_level,
+                                patch_diff,
+                            )
+                        else:
+                            logger.info(
+                                "第 %d 关：右侧旗子已达最大补点次数 (3/3, diff=%.1f)，结束本关开局点旗子",
+                                self.current_level,
+                                patch_diff,
+                            )
+                        self._right_flag_clicked_for_level = self.current_level
+                    else:
+                        # 局部画面几乎无变化：可能旗子尚未滑出或点击被吞，间隔 1.8s 后下拍自动补点
+                        self._next_right_flag_try_at = time.time() + 1.8
+                        logger.info(
+                            "第 %d 关：点击右侧旗子后局部无明显变化 (diff=%.1f < 8.0，疑似旗子未出或点击被吞)，将在下拍自动补点",
+                            self.current_level,
+                            patch_diff,
+                        )
             elif (not self.is_boss_level) and (not self._warned_no_right_flag):
                 self._warned_no_right_flag = True
                 logger.info(
