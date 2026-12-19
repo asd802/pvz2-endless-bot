@@ -1004,8 +1004,13 @@ class EndlessBot:
         work_items, _ = self._get_cell_swap_work_items(emit_warnings=False)
         return bool(work_items)
 
-    def _run_cell_swaps(self, frame: np.ndarray, in_battle: bool = True) -> np.ndarray:
-        """在关卡开局执行「场上自动换植物」任务（优先换 [豆] 喂豆格并全部换完），切回普通关时自动还原原植物。"""
+    def _run_cell_swaps(self, frame: np.ndarray, in_battle: bool = True, max_items: int = 0) -> np.ndarray:
+        """在关卡开局执行「场上自动换植物」任务（优先换 [豆] 喂豆格），切回普通关时自动还原原植物。
+
+        - max_items=0（默认，普通关/静态布阵）：本轮按序换完所有待执行格子；
+        - max_items>0（Boss 关战斗中传 1）：本拍最多换完 max_items 格即交还主循环，让监控列/推车安全防线
+          与 Boss 优先喂豆能在换植物间隙第一时间介入，彻底避免换 5 格耗时 17 秒期间被僵王清场。
+        """
         if self.world_cfg is None or not self.world_cfg.cell_swaps:
             return frame
         if self._cell_swaps_done_for_level == self.current_level:
@@ -1043,20 +1048,24 @@ class EndlessBot:
         changed_any = False
         incomplete_count = 0
         aborted_by_level_end = False
+        executed_count = 0
+        paused_by_budget = False
 
         order_desc = " -> ".join(
             f"({t.row + 1}行{t.col + 1}列:{'复' if m == 'restore' else '换'}#{ds if ds > 0 else '空'})"
             for m, t, ds in work_items
         )
+        budget_note = f" [本拍限换 {max_items} 格，方便穿插安全检测与喂豆]" if max_items > 0 and len(work_items) > max_items else ""
         logger.info(
-            "第 %d 关 (%s) 开始顺序执行 %d 项场上换植物（[豆]格优先）：%s",
+            "第 %d 关 (%s) 开始顺序执行 %d 项场上换植物（[豆]格优先）%s：%s",
             self.current_level,
             "Boss关" if self.is_boss_level else "普通关",
             len(work_items),
+            budget_note,
             order_desc,
         )
 
-        for mode, task, desired_slot in work_items:
+        for idx_item, (mode, task, desired_slot) in enumerate(work_items):
             if self._is_stopped():
                 incomplete_count += 1
                 break
@@ -1247,12 +1256,24 @@ class EndlessBot:
                 task.swapped_active = False
                 self._warned_missing_restore_slot_cells.discard((task.row, task.col))
             changed_any = True
+            executed_count += 1
+            # 若启用了单拍限额（Boss 关每次换 1 格）且后续仍有待换格子，立即让出本拍给安全防线与优先喂豆
+            if max_items > 0 and executed_count >= max_items and idx_item < len(work_items) - 1:
+                paused_by_budget = True
+                logger.info(
+                    "第 %d 关本拍已完成 %d 格换植物，剩余 %d 格留待下拍冷却间隙继续（优先交回安全监测与喂豆）",
+                    self.current_level,
+                    executed_count,
+                    len(work_items) - idx_item - 1,
+                )
+                break
 
-        self._cell_swap_attempts_for_level += 1
-        if (not aborted_by_level_end) and (incomplete_count == 0 or not has_shovel or self._cell_swap_attempts_for_level >= 3):
-            self._cell_swaps_done_for_level = self.current_level
-            if incomplete_count > 0:
-                logger.warning("第 %d 关场上换植物已达最大重试轮数，仍有 %d 项未完成，已放行后续战斗流程", self.current_level, incomplete_count)
+        if not paused_by_budget:
+            self._cell_swap_attempts_for_level += 1
+            if (not aborted_by_level_end) and (incomplete_count == 0 or not has_shovel or self._cell_swap_attempts_for_level >= 3):
+                self._cell_swaps_done_for_level = self.current_level
+                if incomplete_count > 0:
+                    logger.warning("第 %d 关场上换植物已达最大重试轮数，仍有 %d 项未完成，已放行后续战斗流程", self.current_level, incomplete_count)
 
         if changed_any:
             if self.lineup_manager.snapshot is not None:
@@ -2888,6 +2909,32 @@ class EndlessBot:
             logger.info("第 %d 关开局阵型体检通过：所有受监控格子均完好。", self.current_level)
             return True, latest_frame
 
+        # 安全拦截：若扫出的缺失格中命中后排监控列（>=2 格同时全空，或 Boss 关进战已超 12s 说明系本关刚被僵王摧毁），
+        # 直接触发局内重开本关，绝不把被炸光的后排塞进补阵队列傻补几十秒并屏蔽安全监控！
+        watch_cols_0 = {
+            int(c) - 1
+            for c in self.safety_cfg.get("watch_damage_columns", [2])
+            if str(c).isdigit() and 1 <= int(c) <= 9
+        }
+        watch_missing = [m for m in missing if m.col in watch_cols_0]
+        if watch_missing and (
+            len(watch_missing) >= 2
+            or (self.is_boss_level and (time.time() - self._battle_started_at >= 12.0))
+        ):
+            pos_w = "、".join(f"{m.row + 1}行{m.col + 1}列" for m in watch_missing)
+            logger.warning(
+                "第 %d 关开局补阵扫描发现后排监控列严重受损（%d 格缺失：%s，总缺 %d 格），判定防线已遭摧毁，直接触发重开本关！",
+                self.current_level,
+                len(watch_missing),
+                pos_w,
+                len(missing),
+            )
+            keep_going = self._handle_level_retry_or_halt(
+                reason=f"补阵扫描检出后排监控列受损（{pos_w}，总缺 {len(missing)} 格）",
+                alert_key="replant_watch_col_damage",
+            )
+            return keep_going, None
+
         max_auto = int(self.lineup_cfg.get("max_auto_replant_cells", 10))
         if len(missing) > max_auto:
             report = ReplantReport(ok=False, fused=True, missing=missing)
@@ -3099,64 +3146,89 @@ class EndlessBot:
             self._notify_world_cfg_changed()
 
     def _handle_defeat(self, frame: np.ndarray, meta: Dict[str, Any]) -> bool:
-        """处理进入失败界面：保存诊断截图；若存在明确免费的重新挑战按钮且未超重试上限则自动重开，含钻石/复活则严格停机告警。"""
-        shot_path = self._save_stuck_screenshot(frame)
-        shot_note = f"\n失败现场截图: {shot_path}" if shot_path else ""
+        """处理进入失败界面：保存诊断截图；自动等待吃脑子动画播完弹出结算框，检出免费重开则自动重开，含钻石/复活严格停机告警。"""
         hit_name = str(meta["hit"].name) if meta.get("hit") is not None else "defeat"
-
-        ocr_boxes = meta.get("ocr_boxes") or ocr_detect_text_boxes(frame)
+        cur_frame = frame
+        ocr_boxes = meta.get("ocr_boxes") or ocr_detect_text_boxes(cur_frame)
         joined = " ".join(b.text for b in ocr_boxes) if ocr_boxes else ""
-        has_pay_danger = any(k in joined for k in ("钻", "复活", "购买", "支付", "充值", "元", "VIP", "商城"))
+        pay_keywords = ("钻", "复活", "购买", "支付", "充值", "元", "VIP", "商城")
+        retry_keywords = ("再试一次", "重新挑战", "重新开始", "重新尝试", "重玩", "再次挑战", "重试")
+        has_pay_danger = any(k in joined for k in pay_keywords)
         max_retries = max(1, int(self.safety_cfg.get("max_consecutive_level_retries", 5)))
+        allow_restart = bool(self.safety_cfg.get("restart_on_defeat", True))
 
-        if bool(self.safety_cfg.get("restart_on_defeat", True)) and not has_pay_danger:
-            free_retry_pt: Optional[Tuple[int, int, str]] = None
-            tpl_retry = self.matcher.match(frame, "btn_retry_endless")
-            if tpl_retry is not None:
-                free_retry_pt = (tpl_retry.cx, tpl_retry.cy, "模板:btn_retry_endless")
-            elif ocr_boxes:
-                ocr_btn = find_ocr_button(
-                    ocr_boxes,
-                    ("再试一次", "重新挑战", "重新开始", "重玩", "再次挑战"),
-                    prefer_lower=True,
-                )
-                if ocr_btn is not None:
-                    free_retry_pt = (ocr_btn.cx, ocr_btn.cy, f"OCR:{ocr_btn.text}")
+        # 步骤 1：若允许失败自动重开且当前未见付费字样，最多轮询 6.5 秒等待“僵尸们吃掉了你的脑子”动画结束弹出结算按钮
+        free_retry_pt: Optional[Tuple[int, int, str]] = None
+        if allow_restart and not has_pay_danger:
+            wait_deadline = time.time() + 6.5
+            probe_round = 0
+            while True:
+                probe_round += 1
+                tpl_retry = self.matcher.match(cur_frame, "btn_retry_endless")
+                if tpl_retry is not None:
+                    free_retry_pt = (tpl_retry.cx, tpl_retry.cy, "模板:btn_retry_endless")
+                    break
+                if ocr_boxes:
+                    ocr_btn = find_ocr_button(ocr_boxes, retry_keywords, prefer_lower=True)
+                    if ocr_btn is not None:
+                        free_retry_pt = (ocr_btn.cx, ocr_btn.cy, f"OCR:{ocr_btn.text}")
+                        break
 
-            if free_retry_pt is not None:
-                self._rollback_boss_swaps_this_level()
-                self._level_fail_streak += 1
-                if self._level_fail_streak < max_retries:
-                    logger.warning(
-                        "第 %d 关进入失败界面（连续第 %d/%d 次），检测到免费重开按钮 [%s] -> (%d, %d)，自动重开本关！%s",
+                if self._is_stopped() or time.time() >= wait_deadline:
+                    break
+                if probe_round == 1:
+                    logger.info(
+                        "第 %d 关检测到失败界面（当前文字: %s），等待吃脑子动画结束弹出重开按钮（最多 6.5s）...",
                         self.current_level,
-                        self._level_fail_streak,
-                        max_retries,
-                        free_retry_pt[2],
-                        free_retry_pt[0],
-                        free_retry_pt[1],
-                        shot_note.replace("\n", " | "),
+                        joined[:60] or "无",
                     )
-                    self._reset_battle_runtime_state()
-                    self._replanted_for_level = -1
-                    self._cell_swaps_done_for_level = -1
-                    self._right_flag_clicked_for_level = -1
-                    self.adb.tap(free_retry_pt[0], free_retry_pt[1], delay=False)
-                    self._mark_expected_screen("失败界面自动重开")
-                    time.sleep(1.5)
-                    return True
-                return self._pause_and_alert(
-                    title=f"第 {self.current_level} 关连续 {self._level_fail_streak} 次失败，已暂停等待人工处理",
-                    detail=f"命中 [{hit_name}]，已达连续重试上限 ({max_retries} 次)。画面文字: {joined[:120] or '无'}{shot_note}",
-                    alert_key=f"defeat_streak_{self.current_level}",
-                    try_pause_game=False,
+                time.sleep(1.1)
+                cur_frame = self.adb.screencap()
+                ocr_boxes = ocr_detect_text_boxes(cur_frame)
+                joined = " ".join(b.text for b in ocr_boxes) if ocr_boxes else ""
+                if any(k in joined for k in pay_keywords):
+                    has_pay_danger = True
+                    logger.warning("失败结算弹窗检测到钻石/复活/付费字样 (OCR=%s)，严禁自动点击！", joined[:80])
+                    break
+
+        shot_path = self._save_stuck_screenshot(cur_frame)
+        shot_note = f"\n失败现场截图: {shot_path}" if shot_path else ""
+
+        # 步骤 2：检出明确免费的重新挑战按钮且未达连续失败上限 -> 回滚 Boss 临时换植物并自动重开
+        if allow_restart and (not has_pay_danger) and free_retry_pt is not None:
+            self._rollback_boss_swaps_this_level()
+            self._level_fail_streak += 1
+            if self._level_fail_streak < max_retries:
+                logger.warning(
+                    "第 %d 关进入失败界面（连续第 %d/%d 次），检测到免费重开按钮 [%s] -> (%d, %d)，自动重开本关！%s",
+                    self.current_level,
+                    self._level_fail_streak,
+                    max_retries,
+                    free_retry_pt[2],
+                    free_retry_pt[0],
+                    free_retry_pt[1],
+                    shot_note.replace("\n", " | "),
                 )
+                self._reset_battle_runtime_state()
+                self._replanted_for_level = -1
+                self._cell_swaps_done_for_level = -1
+                self._right_flag_clicked_for_level = -1
+                self.adb.tap(free_retry_pt[0], free_retry_pt[1], delay=False)
+                self._mark_expected_screen("失败界面自动重开")
+                time.sleep(1.5)
+                return True
+            return self._pause_and_alert(
+                title=f"第 {self.current_level} 关连续 {self._level_fail_streak} 次失败，已暂停等待人工处理",
+                detail=f"命中 [{hit_name}]，已达连续重试上限 ({max_retries} 次)。画面文字: {joined[:120] or '无'}{shot_note}",
+                alert_key=f"defeat_streak_{self.current_level}",
+                try_pause_game=False,
+            )
 
         return self._pause_and_alert(
             title="关卡失败（防线失守）",
             detail=(
                 f"命中失败界面 [{hit_name}]"
-                f"{'（检测到钻石复活/付费字样，已严禁自动点击）' if has_pay_danger else '（未检出免费重开按钮，请人工处理）'}。\n"
+                f"{'（检测到钻石复活/付费字样，已严禁自动点击）' if has_pay_danger else '（等待弹窗后仍未检出免费重开按钮，请人工处理）'}。\n"
                 f"画面文字: {joined[:120] or '无'}{shot_note}"
             ),
             alert_key="defeat",
@@ -3497,12 +3569,16 @@ class EndlessBot:
         lineup_enabled = bool(self.lineup_cfg.get("enabled", True)) and self.lineup_manager.snapshot is not None
         start_replant_delay = float(self.lineup_cfg.get("battle_start_replant_delay_sec", 5.0))
         start_scan_done = (not lineup_enabled) or (self._replanted_for_level == self.current_level)
-        pending_swaps_now = self._has_pending_cell_swaps()
-        pending_swap_cells = (
-            {(t.row, t.col) for _, t, _ in self._get_cell_swap_work_items(emit_warnings=False)[0]}
-            if pending_swaps_now
-            else set()
+        pending_work_items = (
+            self._get_cell_swap_work_items(emit_warnings=False)[0]
+            if (self.world_cfg is not None and self.world_cfg.cell_swaps and self._cell_swaps_done_for_level != self.current_level)
+            else []
         )
+        pending_swaps_now = bool(pending_work_items)
+        pending_swap_cells = {(t.row, t.col) for _, t, _ in pending_work_items}
+        snap_now = self.lineup_manager.snapshot
+        boss_feed_cells_now = set(snap_now.get_boss_feed_cells()) if (snap_now is not None and self.is_boss_level) else set()
+        pending_feed_swaps = bool(pending_swap_cells & boss_feed_cells_now)
 
         # 安全防线 2.1：小推车基线锁定（Boss 关满 3.5s 且二倍速就绪即尽早锁定，绝不死等补阵完成才开启推车保护）
         mower_lock_delay = min(start_replant_delay, 3.5) if self.is_boss_level else start_replant_delay
@@ -3516,10 +3592,12 @@ class EndlessBot:
                     [r + 1 for r in self._battle_initial_mowers],
                 )
 
-        # 安全防线 2.2：后排重点列（默认第 2 列）受损监控；排除待补种与待换植物的格子，达标立刻暂停重开
+        # 安全防线 2.2：后排重点列（默认第 2 列）受损监控；Boss 关逐格换植物期间照常开启（仅排除正在换植物的格），达标立刻暂停重开
         watch_cols = list(self.safety_cfg.get("watch_damage_columns", [2]))
         confirm_needed = max(1, int(self.safety_cfg.get("damage_confirm_frames", 2)))
-        damage_watch_ready = start_scan_done or (self.is_boss_level and (not pending_swaps_now) and (now - self._battle_started_at >= start_replant_delay + 2.0))
+        damage_watch_ready = start_scan_done or (
+            self.is_boss_level and speed_ready and (now - self._battle_started_at >= start_replant_delay + 2.0)
+        )
         if damage_watch_ready and watch_cols:
             skip_watch_keys = {(it.missing.row, it.missing.col) for it in self._pending_replant_cells} | pending_swap_cells
             damaged_cells = [
@@ -3629,38 +3707,59 @@ class EndlessBot:
                     )
 
         # 步骤 3（严格有序 + 单拍互斥动作阶段机）：
-        # 优先级严格为：A 场上换植物（[豆]格最先换并全部换完） -> B Boss优先喂豆 -> C 开局补阵/推队列 -> D 常规喂豆 -> E 能量花补豆
-        # 凡本拍执行了 A/B/C/D 任一实际点击动作，立即结束本拍，下拍用全新画面推进，彻底杜绝换植物、补阵、喂豆与补豆混在一起！
+        # Boss 关黄金节奏：A0 先换 [豆] 喂豆格(1格) -> B 立刻喂豆打断僵王 -> A1 喂豆冷却空档逐格换完其余格 -> C 补阵 -> D 常规喂豆 -> E 能量花补豆
+        # 凡本拍执行了任一实际点击动作，立即结束本拍，下拍先跑步骤 2 安全防线再用全新画面推进，绝不混跑、不留安全盲区！
         tick_action_ts = time.time()
+        boss_feed_delay = float(self.boss_cfg.get("boss_feed_start_delay_sec", 2.0))
+        swap_delay = min(start_replant_delay, max(1.8, boss_feed_delay)) if self.is_boss_level else start_replant_delay
 
-        # 阶段 A（最高动作优先）：若本关存在待执行的场上换植物/普通关恢复任务，必须先把全部植物换完再喂豆/补阵/补豆
-        if pending_swaps_now:
+        # 阶段 A0（最高动作优先）：Boss 关若存在待换的 [豆] 喂豆目标格，必须先换好 [豆] 格（限 1 格即结束本拍，下拍立刻先喂第 1 口豆！）
+        if pending_feed_swaps:
             if not speed_ready:
                 return True
-            boss_feed_delay = float(self.boss_cfg.get("boss_feed_start_delay_sec", 2.0))
-            swap_delay = min(start_replant_delay, max(1.8, boss_feed_delay)) if self.is_boss_level else start_replant_delay
             if now - self._battle_started_at < swap_delay:
                 return True
             if self._ensure_visual_baselines(latest_frame):
                 self._replanted_for_level = self.current_level
-            latest_frame = self._run_cell_swaps(latest_frame, in_battle=True)
-            # 只要本关仍在换植物或刚换完植物，本拍直接结束，下拍以干净新画面立刻衔接喂豆或补阵
+            latest_frame = self._run_cell_swaps(latest_frame, in_battle=True, max_items=1)
             return True
 
-        # 阶段 B（Boss 关换植物全部完成后）：若开启「Boss 关优先先喂豆」，立刻给刚换好的 [豆] 格喂豆压制僵王
-        # 注：若已到开局补阵时间且已喂出至少 1 口豆、开局补阵尚未扫描，则先放行 1 拍给阶段 C 完成补阵，防止补阵被喂豆无限饿死
+        # 阶段 B（[豆]格换完后立刻压制僵王）：若开启「Boss 关优先先喂豆」，立即给刚换好的 [豆] 格喂豆打断僵王；
+        # 喂豆进入 4.5s 冷却空档时自动放行给阶段 A1 逐格换完剩余植物，实现“边控 Boss 边换阵，每拍必跑安全监测”
         boss_feed_first = bool(self.boss_cfg.get("boss_feed_first", True))
         if speed_ready and self.is_boss_level and boss_feed_first:
             need_yield_for_replant = (
                 lineup_enabled
                 and (not start_scan_done)
+                and (not pending_swaps_now)
                 and (now - self._battle_started_at >= start_replant_delay)
                 and (self._boss_feeds_this_level >= 1)
             )
             if not need_yield_for_replant:
                 fed_early = self._try_feed_plant_food(latest_frame)
+                if not fed_early and self._last_feed_action_at >= tick_action_ts and boss_feed_cells_now:
+                    min_feed_fails = min(self._feed_cell_fail_counts.get(cell, 0) for cell in boss_feed_cells_now)
+                    if min_feed_fails >= 5:
+                        return self._handle_level_retry_or_halt(
+                            reason=f"Boss 关所有喂豆目标格均连续 {min_feed_fails} 次喂豆未生效（核心攻击格疑似全毁）",
+                            alert_key="boss_feed_deadlock",
+                        )
                 if fed_early or self._last_feed_action_at >= tick_action_ts:
                     return True
+
+        # 阶段 A1（喂豆冷却间隙 / 普通关恢复全部原植物）：执行剩余待换植物任务
+        if pending_swaps_now:
+            if not speed_ready:
+                return True
+            if now - self._battle_started_at < swap_delay:
+                return True
+            if self._ensure_visual_baselines(latest_frame):
+                self._replanted_for_level = self.current_level
+            # Boss 关每拍换 1 格穿插喂豆与安全巡检；普通关一次按序换完快速恢复满阵
+            latest_frame = self._run_cell_swaps(
+                latest_frame, in_battle=True, max_items=(1 if self.is_boss_level else 0)
+            )
+            return True
 
         # 阶段 C：开局单次视觉基线补齐、开局被吃空位巡检与非阻塞冷却队列推进
         replant_acted = False
@@ -3675,8 +3774,10 @@ class EndlessBot:
                 keep_going, scanned_frame = self._run_battle_start_replant_scan()
                 if not keep_going:
                     return False
-                if scanned_frame is not None:
-                    latest_frame = scanned_frame
+                if scanned_frame is None:
+                    # 补阵扫描因监控列严重受损触发重开后，立刻结束本拍等待下一轮回到开始界面
+                    return True
+                latest_frame = scanned_frame
                 start_scan_done = True
                 if self._battle_replanted_count > prev_cnt or self._pending_replant_cells:
                     replant_acted = True
@@ -3695,6 +3796,13 @@ class EndlessBot:
         # 阶段 D：常规喂豆（普通关按多区域进度条喂豆 / Boss 关非 boss_feed_first 或让路补阵后的喂豆）
         if speed_ready:
             fed_now = self._try_feed_plant_food(latest_frame)
+            if (not fed_now) and self.is_boss_level and self._last_feed_action_at >= tick_action_ts and boss_feed_cells_now:
+                min_feed_fails = min(self._feed_cell_fail_counts.get(cell, 0) for cell in boss_feed_cells_now)
+                if min_feed_fails >= 5:
+                    return self._handle_level_retry_or_halt(
+                        reason=f"Boss 关所有喂豆目标格均连续 {min_feed_fails} 次喂豆未生效（核心攻击格疑似全毁）",
+                        alert_key="boss_feed_deadlock",
+                    )
             if fed_now or self._last_feed_action_at >= tick_action_ts:
                 return True
 

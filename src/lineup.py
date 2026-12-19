@@ -1063,13 +1063,25 @@ class LineupManager:
 
             if require_low_detail:
                 # 结合中心边缘纹理能量比过滤开火/紫瓷砖/大招光效导致的单纯色彩掉分，真正被啃空才会低纹理
+                # 同步纳入纤细/小体型植物（如卡槽#6 暗影豌豆等沙地占比高植物）被吃空/炸空判据：
+                # 第 90 关实测被炸空时 sim 仍可达 0.62~0.74，但 empty_sim 飙升至 0.83~0.89 且 det 暴跌至 0.17~0.26
+                slender_or_bare_empty = (
+                    baseline_sim < 0.88
+                    and detail_ratio <= min(empty_detail_max, 0.42)
+                    and (
+                        not self._empty_patches
+                        or (empty_sim >= max(empty_th, 0.78) and empty_sim >= baseline_sim + 0.04)
+                    )
+                )
                 is_damaged = (
-                    baseline_sim < dmg_th and detail_ratio <= empty_detail_max + 0.08
-                ) or (
-                    bool(self._empty_patches)
-                    and empty_sim >= empty_th
-                    and baseline_sim < dmg_th + 0.14
-                    and detail_ratio <= empty_detail_max + 0.12
+                    (baseline_sim < dmg_th and detail_ratio <= empty_detail_max + 0.08)
+                    or (
+                        bool(self._empty_patches)
+                        and empty_sim >= empty_th
+                        and baseline_sim < dmg_th + 0.14
+                        and detail_ratio <= empty_detail_max + 0.12
+                    )
+                    or slender_or_bare_empty
                 )
             else:
                 is_damaged = baseline_sim < dmg_th or (
