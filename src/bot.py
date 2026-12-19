@@ -43,6 +43,7 @@ from src.vision import (
     compare_patch_similarity,
     compare_slot_with_card,
     compute_frame_diff_score,
+    compute_patch_detail_ratio,
     crop_rect,
     find_dropped_plant_food_points,
     find_ocr_button,
@@ -217,6 +218,11 @@ class EndlessBot:
         self._cell_swap_cooldown_wait_since: float = 0.0
         self._last_cell_swap_action_at: float = 0.0
         self._last_feed_action_at: float = 0.0
+        # 本关换植物时已确认铲空但新植物暂未种上的格子集合（下拍重试免重复点铲子，种上或重置战斗态时清理）
+        self._shoveled_empty_cells: set = set()
+        # 本关换植物目标卡槽的就绪亮度基准与动态冷却阈值（防止高亮度5阶卡在冷却中途被静态 min_val 误判就绪而提前铲空）
+        self._cell_swap_slot_ready_val: Dict[int, float] = {}
+        self._cell_swap_slot_dynamic_min_val: Dict[int, float] = {}
         # 下一次允许尝试种能量花的最早时间戳（成功种下用全冷却保护，失败按指数退避防止冷却期刷屏）
         self._next_power_lily_try_at: float = 0.0
         # 每个能量花卡槽的独立冷却保护截止时间与连续失败计数
@@ -296,6 +302,9 @@ class EndlessBot:
         self._cell_swap_cooldown_wait_since = 0.0
         self._last_cell_swap_action_at = 0.0
         self._last_feed_action_at = 0.0
+        self._shoveled_empty_cells.clear()
+        self._cell_swap_slot_ready_val.clear()
+        self._cell_swap_slot_dynamic_min_val.clear()
         self._last_pf_diag_log_at = 0.0
         self._logged_pf_status_this_level = False
         self._last_lily_wait_log_at = 0.0
@@ -1070,11 +1079,13 @@ class EndlessBot:
         return bool(work_items)
 
     def _run_cell_swaps(self, frame: np.ndarray, in_battle: bool = True, max_items: int = 0) -> np.ndarray:
-        """在关卡开局快速执行全部「场上自动换植物」任务（[豆]喂豆格排首位，随后立刻极速换完其余格再喂豆）。
+        """在关卡开局快速、可靠地执行全部「场上自动换植物」任务（[豆]喂豆格排首位，全部换完后再喂豆）。
 
-        - 复用 `adb.tap_batch` 单通道合并「铲子→旧格→卡槽→新格」4 次点击并改用 `screencap_fast`，
-          单格换植物耗时从 ~4s 压缩至 ~1.1s，5 格整列约 5~6s 内一口气全部换完；
-        - 若目标卡槽仍在冷却超过 2.5s，先让出本拍让安全监控（按行重开/小推车）介入，下拍继续补换且不消耗失败计数。
+        可靠性保障（根治“铲掉了没种下植物”与空草坪覆盖基准问题）：
+        - 分两段独立执行「点铲子→铲旧(落稳0.32s)」与「选卡槽→种新(落稳0.48s)」，彻底避免 4 点连发吞掉种卡点击；
+        - 种下后自动学习目标卡槽动态冷却亮度阈值，防止高亮度卡槽在冷却中途被误判就绪而提前铲空下一格；
+        - 截屏校验新植物是否真实落地（兼容普通沙地与紫瓷砖），检出“已铲空未种下”时立刻免铲补种最多 2 次；
+        - 若仍未种下则严禁覆写基准小图、严禁标记 swapped_active，并记录已铲空格供下拍免铲续种，继续锁住喂豆。
         """
         if self.world_cfg is None or not self.world_cfg.cell_swaps:
             return frame
@@ -1208,16 +1219,20 @@ class EndlessBot:
                         task.restore_boss_feed = True
                         changed_any = True
 
-            # 步骤 2：若需改种/恢复新植物，先确认目标卡槽就绪（未就绪绝不提前铲旧植物）
+            # 步骤 2：若需改种/恢复新植物，先结合动态冷却亮度确认目标卡槽真正就绪（未就绪绝不提前铲旧植物）
             # 战斗中单次最多等 2.5s 冷却；若仍冷却中则先让出本拍跑安全防线，不计入失败上限（持续超时 45s 才放弃防死锁）
             action_tag = "普通关自动恢复原植物" if mode == "restore" else "场上换植物"
             slot_rect = None
+            before_slot_sat, before_slot_val = 0.0, 0.0
+            eff_min_val = min_val
             if desired_slot > 0:
                 if desired_slot > self.profile.seed_slot_count:
                     logger.warning("%s目标卡槽 #%d 越界，跳过", action_tag, desired_slot)
                     continue
                 slot_rect = self.profile.get_seed_slot_rect(desired_slot)
-                ready = is_seed_slot_ready(latest, slot_rect, min_sat, min_val)
+                eff_min_val = max(min_val, self._cell_swap_slot_dynamic_min_val.get(desired_slot, 0.0))
+                before_slot_sat, before_slot_val = measure_seed_slot_hsv(latest, slot_rect)
+                ready = before_slot_sat >= min_sat and before_slot_val >= eff_min_val
                 wait_sec = 2.5 if in_battle else 12.0
                 wait_deadline = time.time() + wait_sec
                 while not ready and time.time() < wait_deadline and not self._is_stopped():
@@ -1226,7 +1241,8 @@ class EndlessBot:
                     if in_battle and self._is_level_ending_or_not_battle(latest):
                         aborted_by_level_end = True
                         break
-                    ready = is_seed_slot_ready(latest, slot_rect, min_sat, min_val)
+                    before_slot_sat, before_slot_val = measure_seed_slot_hsv(latest, slot_rect)
+                    ready = before_slot_sat >= min_sat and before_slot_val >= eff_min_val
                 if aborted_by_level_end:
                     logger.info("第 %d 关等待换植物卡槽冷却时检测到关卡结束/失败，立即中止", self.current_level)
                     break
@@ -1235,40 +1251,64 @@ class EndlessBot:
                     if self._cell_swap_cooldown_wait_since <= 0:
                         self._cell_swap_cooldown_wait_since = now_cd
                     waited_total = now_cd - self._cell_swap_cooldown_wait_since
+                    # 防死锁自松弛：若已满足基础静态阈值但因动态学习亮度偏高连续等待超 10s，逐步回落动态阈值
+                    if (
+                        waited_total >= 10.0
+                        and before_slot_sat >= min_sat
+                        and before_slot_val >= min_val
+                        and desired_slot in self._cell_swap_slot_dynamic_min_val
+                    ):
+                        relaxed = max(min_val, self._cell_swap_slot_dynamic_min_val[desired_slot] - 12.0)
+                        self._cell_swap_slot_dynamic_min_val[desired_slot] = relaxed
+                        logger.info(
+                            "%s 卡槽 #%d 动态冷却亮度阈值自松弛至 %.0f（当前 sat=%.0f/val=%.0f）",
+                            action_tag,
+                            desired_slot,
+                            relaxed,
+                            before_slot_sat,
+                            before_slot_val,
+                        )
                     if in_battle and waited_total < 45.0:
                         paused_by_cooldown = True
                         logger.info(
-                            "%s (%d行%d列 -> 卡槽#%d) 等待卡槽冷却中（已等 %.1fs/45s），先交还安全监测，下拍继续换完再喂豆",
+                            "%s (%d行%d列 -> 卡槽#%d) 等待卡槽冷却中（sat=%.0f/val=%.0f, 需>=%.0f, 已等 %.1fs/45s），先交还安全监测，下拍继续换完再喂豆",
                             action_tag,
                             task.row + 1,
                             task.col + 1,
                             desired_slot,
+                            before_slot_sat,
+                            before_slot_val,
+                            eff_min_val,
                             waited_total,
                         )
                         break
                     incomplete_count += 1
                     logger.warning(
-                        "%s (%d行%d列 -> 卡槽#%d) 卡槽持续冷却/阳光不足超过 %.0fs，跳过本项",
+                        "%s (%d行%d列 -> 卡槽#%d) 卡槽持续冷却/阳光不足超过 %.0fs（sat=%.0f/val=%.0f），跳过本项",
                         action_tag,
                         task.row + 1,
                         task.col + 1,
                         desired_slot,
                         waited_total,
+                        before_slot_sat,
+                        before_slot_val,
                     )
                     continue
 
-            # 步骤 3：判断是否需要先点铲子（目标为空地时必铲；目标为种新植物但当前格原本为空地时直接种，避免空地空点铲子）
+            # 步骤 3：判断是否需要先点铲子（已在上拍铲空待补种或原本为空地时直接免铲种植，避免空点铲子）
+            cell_key_rc = (task.row, task.col)
             need_shovel = True
             if desired_slot > 0:
-                if mode == "restore" and task.target_slot == 0 and existing_spec is None:
+                if cell_key_rc in self._shoveled_empty_cells:
+                    need_shovel = False
+                elif mode == "restore" and task.target_slot == 0 and existing_spec is None:
                     need_shovel = False
                 elif mode == "swap" and existing_spec is None and task.restore_slot == 0:
                     need_shovel = False
 
             cell_rect = self.profile.get_cell_rect(task.row, task.col)
-            before_patch = crop_rect(latest, cell_rect) if (in_battle and desired_slot > 0) else None
+            before_patch = crop_rect(latest, cell_rect) if desired_slot > 0 else None
             cx, cy = cell_rect.center
-            tap_pts: List[Tuple[int, int]] = []
             if need_shovel:
                 if not has_shovel or shovel_pt is None:
                     if not self._warned_no_shovel:
@@ -1279,44 +1319,59 @@ class EndlessBot:
                             action_tag,
                         )
                     break
-                tap_pts.append(shovel_pt)
-                tap_pts.append((cx, cy))
+                # 步骤 4A：先独立执行「点铲子 -> 铲旧植物」并落稳 0.32s，杜绝铲除过渡期吞掉后续选卡点击
+                self._last_cell_swap_action_at = time.time()
+                self.adb.tap(shovel_pt[0], shovel_pt[1], delay=False)
+                time.sleep(0.18)
+                self.adb.tap(cx, cy, delay=False)
+                time.sleep(0.32 if desired_slot > 0 else 0.35)
 
+            sx, sy = 0, 0
             if desired_slot > 0:
+                # 步骤 4B：再独立执行「选卡槽 -> 种到目标格」并落稳 0.48s，确保植物落地动画与卡槽冷却遮罩均已刷新
                 sx, sy = self.profile.get_seed_slot_rect(desired_slot).center
-                tap_pts.append((sx, sy))
-                tap_pts.append((cx, cy))
+                self._last_cell_swap_action_at = time.time()
+                self.adb.tap(sx, sy, delay=False)
+                time.sleep(0.22)
+                self.adb.tap(cx, cy, delay=False)
+                time.sleep(0.48)
 
-            # 步骤 4：单通道极速连点执行「铲旧 + 改种」（单格仅发起 1 次 adb shell，耗时压至 ~0.75s）
-            self._last_cell_swap_action_at = time.time()
-            if hasattr(self.adb, "tap_batch"):
-                self.adb.tap_batch(tap_pts, jitter=1)
-            else:
-                for p_idx, (px, py) in enumerate(tap_pts):
-                    self.adb.tap(px, py, delay=False)
-                    if p_idx < len(tap_pts) - 1:
-                        time.sleep(0.10)
-            time.sleep(0.28)
-
-            # 步骤 5：极速截屏校验换植物是否真实生效（拦截开局过场动画吞点击导致未换植物就提前喂豆）
+            # 步骤 5：极速截屏校验换植物是否真实落地（同时拦截“过场吞点击”与“已铲空但未种下植物”）
             latest = self.adb.screencap_fast()
             if in_battle and self._is_level_ending_or_not_battle(latest):
                 aborted_by_level_end = True
                 logger.info("第 %d 关换植物后检测到关卡已结束/失败，跳过异常帧基准更新", self.current_level)
                 break
 
-            if (
-                in_battle
-                and desired_slot > 0
-                and before_patch is not None
-                and slot_rect is not None
-                and (time.time() - self._battle_started_at) < 14.0
-                and self._cell_swap_attempts_for_level < 4
-            ):
+            empty_detail_max = float(self.lineup_cfg.get("empty_detail_ratio_max", 0.52))
+            after_slot_sat, after_slot_val = (
+                measure_seed_slot_hsv(latest, slot_rect) if (desired_slot > 0 and slot_rect is not None) else (0.0, 0.0)
+            )
+            det_vs_before = 1.0
+            after_emp = 0.0
+            same_sim = 0.0
+
+            if desired_slot > 0 and before_patch is not None and slot_rect is not None:
                 after_patch = crop_rect(latest, cell_rect)
                 same_sim = compare_patch_similarity(after_patch, before_patch)
-                slot_still_ready = is_seed_slot_ready(latest, slot_rect, min_sat, min_val)
-                if same_sim >= 0.92 and slot_still_ready:
+                det_vs_before = compute_patch_detail_ratio(after_patch, before_patch)
+                after_emp = (
+                    self.lineup_manager._compute_empty_similarity(after_patch)
+                    if self.lineup_manager._empty_patches
+                    else 0.0
+                )
+                slot_went_cooldown = (before_slot_val - after_slot_val) >= 18.0
+                slot_still_ready = after_slot_sat >= min_sat and after_slot_val >= eff_min_val
+
+                # 校验 5A：开局过场动画吞掉了铲子与种卡（旧植物原封不动且卡槽未冷却）
+                if (
+                    in_battle
+                    and need_shovel
+                    and (time.time() - self._battle_started_at) < 14.0
+                    and self._cell_swap_attempts_for_level < 4
+                    and same_sim >= 0.92
+                    and slot_still_ready
+                ):
                     incomplete_count += 1
                     logger.warning(
                         "第 %d 关%s (%d行%d列 -> 卡槽#%d) 点击后画面几乎无变化(sim=%.2f)且卡槽未进入冷却，"
@@ -1330,15 +1385,158 @@ class EndlessBot:
                     )
                     break
 
+                # 校验 5B：检测“旧植物已铲掉但新植物未种下”（兼容普通沙地与紫瓷砖），检出后最多立刻免铲补种 2 次
+                missed_plant = False
+                for check_round in range(3):
+                    if check_round > 0:
+                        # 标记已铲空：无论立即补救还是下拍重试，绝不再重复点铲子
+                        self._shoveled_empty_cells.add(cell_key_rc)
+                        if self._is_stopped():
+                            break
+                        if not (after_slot_sat >= min_sat and after_slot_val >= eff_min_val):
+                            break
+                        logger.warning(
+                            "第 %d 关%s (%d行%d列 -> 卡槽#%d) 检出已铲空但未种下"
+                            "(det=%.2f, emp=%.2f, sim=%.2f, 卡槽sat=%.0f/val=%.0f)，立刻免铲补种第 %d/2 次！",
+                            self.current_level,
+                            action_tag,
+                            task.row + 1,
+                            task.col + 1,
+                            desired_slot,
+                            det_vs_before,
+                            after_emp,
+                            same_sim,
+                            after_slot_sat,
+                            after_slot_val,
+                            check_round,
+                        )
+                        self._last_cell_swap_action_at = time.time()
+                        self.adb.tap(sx, sy, delay=False)
+                        time.sleep(0.24)
+                        self.adb.tap(cx, cy, delay=False)
+                        time.sleep(0.50)
+                        latest = self.adb.screencap_fast()
+                        if in_battle and self._is_level_ending_or_not_battle(latest):
+                            aborted_by_level_end = True
+                            break
+                        after_patch = crop_rect(latest, cell_rect)
+                        same_sim = compare_patch_similarity(after_patch, before_patch)
+                        det_vs_before = compute_patch_detail_ratio(after_patch, before_patch)
+                        after_emp = (
+                            self.lineup_manager._compute_empty_similarity(after_patch)
+                            if self.lineup_manager._empty_patches
+                            else 0.0
+                        )
+                        after_slot_sat, after_slot_val = measure_seed_slot_hsv(latest, slot_rect)
+                        slot_went_cooldown = (before_slot_val - after_slot_val) >= 18.0
+
+                    if need_shovel:
+                        if slot_went_cooldown:
+                            missed_plant = det_vs_before <= 0.30 and (
+                                (not self.lineup_manager._empty_patches) or after_emp >= 0.80
+                            )
+                        else:
+                            missed_plant = (
+                                det_vs_before <= min(empty_detail_max, 0.50)
+                                or (
+                                    bool(self.lineup_manager._empty_patches)
+                                    and after_emp >= 0.78
+                                    and det_vs_before <= empty_detail_max + 0.08
+                                )
+                                or (
+                                    bool(self.lineup_manager._empty_patches)
+                                    and after_emp >= 0.82
+                                    and same_sim >= 0.90
+                                )
+                            )
+                    else:
+                        missed_plant = (not slot_went_cooldown) and (same_sim >= 0.86) and (det_vs_before <= 1.35)
+
+                    if not missed_plant:
+                        if check_round > 0:
+                            logger.info(
+                                "第 %d 关%s (%d行%d列 -> 卡槽#%d) 免铲补种第 %d 次补救成功！"
+                                "(det=%.2f, emp=%.2f, 卡槽val %.0f->%.0f)",
+                                self.current_level,
+                                action_tag,
+                                task.row + 1,
+                                task.col + 1,
+                                desired_slot,
+                                check_round,
+                                det_vs_before,
+                                after_emp,
+                                before_slot_val,
+                                after_slot_val,
+                            )
+                        break
+
+                if aborted_by_level_end:
+                    logger.info("第 %d 关补救换植物时检测到关卡已结束/失败，跳过异常帧基准更新", self.current_level)
+                    break
+
+                if missed_plant:
+                    # 绝不把空草坪保存为新植物基准小图，也不标记 swapped_active，保持严禁提前喂豆
+                    self._shoveled_empty_cells.add(cell_key_rc)
+                    slot_now_ready = after_slot_sat >= min_sat and after_slot_val >= eff_min_val
+                    logger.warning(
+                        "第 %d 关%s (%d行%d列 -> 卡槽#%d) 铲空后仍未能种下植物"
+                        "(det=%.2f, emp=%.2f, sim=%.2f, 卡槽sat=%.0f/val=%.0f)，已保留原基准不覆盖，下拍免铲继续重试！",
+                        self.current_level,
+                        action_tag,
+                        task.row + 1,
+                        task.col + 1,
+                        desired_slot,
+                        det_vs_before,
+                        after_emp,
+                        same_sim,
+                        after_slot_sat,
+                        after_slot_val,
+                    )
+                    if in_battle and (not slot_now_ready):
+                        now_cd = time.time()
+                        if self._cell_swap_cooldown_wait_since <= 0:
+                            self._cell_swap_cooldown_wait_since = now_cd
+                        if now_cd - self._cell_swap_cooldown_wait_since < 45.0:
+                            paused_by_cooldown = True
+                            break
+                    incomplete_count += 1
+                    break
+
+                # 确认新植物落地后：若卡槽亮度显著变暗，自动学习动态冷却阈值防止下一格提前铲空
+                capped_ready = min(before_slot_val, 185.0)
+                if desired_slot not in self._cell_swap_slot_ready_val:
+                    self._cell_swap_slot_ready_val[desired_slot] = capped_ready
+                else:
+                    self._cell_swap_slot_ready_val[desired_slot] = min(
+                        self._cell_swap_slot_ready_val[desired_slot], capped_ready
+                    )
+                base_ready_val = self._cell_swap_slot_ready_val[desired_slot]
+                val_drop = base_ready_val - after_slot_val
+                if val_drop >= 18.0:
+                    learned_min = min(base_ready_val - 14.0, after_slot_val + max(12.0, val_drop * 0.68))
+                    if learned_min > self._cell_swap_slot_dynamic_min_val.get(desired_slot, 0.0):
+                        self._cell_swap_slot_dynamic_min_val[desired_slot] = learned_min
+                        logger.debug(
+                            "换植物卡槽 #%d 自动学习动态冷却亮度阈值: ready=%.0f -> cd=%.0f, 阈值=%.0f",
+                            desired_slot,
+                            base_ready_val,
+                            after_slot_val,
+                            learned_min,
+                        )
+
+            self._shoveled_empty_cells.discard(cell_key_rc)
             if desired_slot > 0:
                 logger.info(
-                    "第 %d 关极速%s完成：(%d行%d列) %s改种卡槽 #%d",
+                    "第 %d 关极速%s完成：(%d行%d列) %s改种卡槽 #%d (det=%.2f, 卡槽val %.0f->%.0f)",
                     self.current_level,
                     action_tag,
                     task.row + 1,
                     task.col + 1,
-                    "已铲旧并" if need_shovel else "在空地直接",
+                    "已铲旧并" if need_shovel else "免铲直接",
                     desired_slot,
+                    det_vs_before,
+                    before_slot_val,
+                    after_slot_val,
                 )
             else:
                 logger.info(
