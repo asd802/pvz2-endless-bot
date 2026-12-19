@@ -2731,6 +2731,16 @@ class EndlessBot:
                 max(full_lawn_rect.y1, min(full_lawn_rect.y2, int(py))),
             )
 
+        def _exec_swipe_segments(segs: List[Tuple[int, int, int, int, int]]) -> None:
+            """执行单段或双线交叉滑动（优先走单次 adb shell 的 swipe_batch，免额外进程启动耗时）。"""
+            if not segs:
+                return
+            if len(segs) >= 2 and hasattr(self.adb, "swipe_batch"):
+                self.adb.swipe_batch(segs)
+            else:
+                for x1, y1, x2, y2, dur in segs:
+                    self.adb.swipe(x1, y1, x2, y2, duration_ms=dur, delay=False)
+
         logger.info(
             "第 %d 关 (%s)：已在 (%d行%d列) 种下能量花（卡槽 #%d，当前豆数 %d/%d），启动全图极速追踪捕豆",
             self.current_level,
@@ -2742,7 +2752,9 @@ class EndlessBot:
             max_pf_slots,
         )
 
-        # 阶段 0（花心出豆弧线蹲点抢收）：实测能量花绽放时豆子均向右上方弹出（Δx≈+80~+135, Δy≈-55~-105，第 1 行贴顶约平飞）
+        # 阶段 0（出豆落点 X 形双线交叉蹲点抢收）：
+        # 实测 1x 模式下能量花约在 1.15~1.45s 弹出可拾取能量豆；此前 0.95s 偏早且单线 115ms 易跳帧漏收，
+        # 改为 1.25s 触发 X 形交叉双扫（duration=170ms 保证 30FPS 下触控点连续无断层）
         in_1x_mode = (
             (not auto_speed)
             or temp_slowed_for_lily
@@ -2750,25 +2762,34 @@ class EndlessBot:
         )
         collect_delay = float(self.boss_cfg.get("power_lily_collect_delay_sec", 0.55))
         if in_1x_mode:
-            phase0_target = min(max(0.95, collect_delay), 1.12)
-            max_track_cycles = 9
-            max_track_sec = 6.2
+            phase0_target = min(max(1.22, collect_delay), 1.38)
+            max_track_cycles = 8
+            max_track_sec = 9.5
         else:
-            phase0_target = min(max(0.40, collect_delay), 0.55)
+            phase0_target = min(max(0.45, collect_delay), 0.60)
             max_track_cycles = 6
-            max_track_sec = 3.8
+            max_track_sec = 5.0
         rem_wait = phase0_target - (time.time() - plant_ts)
         if rem_wait > 0.02:
             time.sleep(rem_wait)
         if pr == 0:
-            # 第 1 行贴近草坪顶边，出豆沿水平略上弧线飞出
-            p0_x1, p0_y1 = _clamp_pt(cx - 50, cy + 12)
-            p0_x2, p0_y2 = _clamp_pt(cx + 135, cy - 12)
+            # 第 1 行贴近草坪顶边：X 形交叉覆盖右上方平飞出豆区与回落弧线
+            p0_a1 = _clamp_pt(cx - 45, cy + 16)
+            p0_a2 = _clamp_pt(cx + 150, cy - 10)
+            p0_b1 = _clamp_pt(cx + 125, cy + 60)
+            p0_b2 = _clamp_pt(cx + 10, cy - 16)
         else:
-            # 第 2~5 行沿实测右上方出豆弧线直接斜切拦截
-            p0_x1, p0_y1 = _clamp_pt(cx - 45, cy - 8)
-            p0_x2, p0_y2 = _clamp_pt(cx + 135, cy - 82)
-        self.adb.swipe(p0_x1, p0_y1, p0_x2, p0_y2, duration_ms=125, delay=False)
+            # 第 2~5 行：X 形交叉覆盖右上方弹出弧线与横向外抛轨迹
+            p0_a1 = _clamp_pt(cx - 40, cy - 4)
+            p0_a2 = _clamp_pt(cx + 150, cy - 86)
+            p0_b1 = _clamp_pt(cx + 130, cy + 28)
+            p0_b2 = _clamp_pt(cx + 15, cy - 95)
+        _exec_swipe_segments(
+            [
+                (p0_a1[0], p0_a1[1], p0_a2[0], p0_a2[1], 170),
+                (p0_b1[0], p0_b1[1], p0_b2[0], p0_b2[1], 170),
+            ]
+        )
 
         after_count = pf_count
         level_ended_midway = False
@@ -2909,37 +2930,44 @@ class EndlessBot:
                     last_tracked_cur = matched_cur
                     cux, cuy = cvx / spd, cvy / spd
 
-                    # 1x 模式奇数连击（首遇未知转弯的 R2 与 R4）用垂直拦网覆盖左右 ±95px 曲率，偶数连击用曲率过点滑切覆盖任意 ADB 延迟抖动；2x 反之
-                    use_wiper = (matched_track_streak % 2 == 1) if in_1x_mode else (matched_track_streak % 2 == 0)
+                    # 实测截屏到触摸生效约 0.55~0.65s；采用「单次 shell 双线 +/T 交叉拦网」(175ms 密帧防 30FPS 跳帧)：
+                    # 1) 第 1 刀沿预测轨迹纵深过点滑切（抗任意速度/ADB 延迟抖动）；
+                    # 2) 第 2 刀在前置预测点横向 ±115px 垂直拦网（抗急转弯绕圈与边缘反弹）
+                    lead_t = 0.58 if in_1x_mode else 0.48
+                    pred_x = float(bx) + cvx * lead_t
+                    pred_y = float(by) + cvy * lead_t
+                    # 边缘反弹修正：若预测点逼近草坪左右/上下边缘，向草坪内侧回拉 35px 防止贴边滑空
+                    if pred_x > full_lawn_rect.x2 - 20:
+                        pred_x = float(full_lawn_rect.x2 - 45)
+                    elif pred_x < full_lawn_rect.x1 + 20:
+                        pred_x = float(full_lawn_rect.x1 + 45)
+                    if pred_y > full_lawn_rect.y2 - 20:
+                        pred_y = float(full_lawn_rect.y2 - 40)
+                    elif pred_y < full_lawn_rect.y1 + 20:
+                        pred_y = float(full_lawn_rect.y1 + 40)
+
                     curv_note = f",弯{turn_deg:+.0f}°" if abs(turn_deg) >= 1.0 else ""
-                    if use_wiper:
-                        lead_t = 0.40 if in_1x_mode else 0.35
-                        pred_x = bx + cvx * lead_t
-                        pred_y = by + cvy * lead_t
-                        perp_x, perp_y = -cuy, cux
-                        sw_x1, sw_y1 = _clamp_pt(int(round(pred_x - perp_x * 95.0)), int(round(pred_y - perp_y * 95.0)))
-                        sw_x2, sw_y2 = _clamp_pt(int(round(pred_x + perp_x * 95.0)), int(round(pred_y + perp_y * 95.0)))
-                        action_desc = (
-                            f"曲率垂直拦网 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2}) "
-                            f"[源={matched_prev}->{matched_cur}{curv_note}]"
-                        )
-                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=115, delay=False)
-                    else:
-                        sx_raw = bx - cux * 45.0
-                        sy_raw = by - cuy * 45.0
-                        lead_len = max(165.0, min(260.0, spd * 0.55 + 55.0))
-                        ex_raw = bx + cux * lead_len
-                        ey_raw = by + cuy * lead_len
-                        sw_x1, sw_y1 = _clamp_pt(int(round(sx_raw)), int(round(sy_raw)))
-                        sw_x2, sw_y2 = _clamp_pt(int(round(ex_raw)), int(round(ey_raw)))
-                        action_desc = (
-                            f"曲率过点滑切 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2}) "
-                            f"[源={matched_prev}->{matched_cur}{curv_note}]"
-                        )
-                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=125, delay=False)
+                    lead_len = max(180.0, min(265.0, spd * 0.72 + 65.0))
+                    sl_x1, sl_y1 = _clamp_pt(int(round(bx - cux * 35.0)), int(round(by - cuy * 35.0)))
+                    sl_x2, sl_y2 = _clamp_pt(int(round(bx + cux * lead_len)), int(round(by + cuy * lead_len)))
+
+                    perp_x, perp_y = -cuy, cux
+                    wp_x1, wp_y1 = _clamp_pt(int(round(pred_x - perp_x * 115.0)), int(round(pred_y - perp_y * 115.0)))
+                    wp_x2, wp_y2 = _clamp_pt(int(round(pred_x + perp_x * 115.0)), int(round(pred_y + perp_y * 115.0)))
+
+                    action_desc = (
+                        f"交叉双网 纵({sl_x1},{sl_y1})->({sl_x2},{sl_y2}) + 横({wp_x1},{wp_y1})->({wp_x2},{wp_y2}) "
+                        f"[源={matched_prev}->{matched_cur}{curv_note}]"
+                    )
+                    _exec_swipe_segments(
+                        [
+                            (sl_x1, sl_y1, sl_x2, sl_y2, 175),
+                            (wp_x1, wp_y1, wp_x2, wp_y2, 175),
+                        ]
+                    )
                     swiped_miss_pts.append((bx, by))
                 else:
-                    # 未形成连续轨迹时重置曲率连击状态；第 1 轮优先围绕刚出花的近花候选拦截，避免被远处首波起射干扰带偏
+                    # 未形成连续轨迹时重置曲率连击状态；第 1 轮优先围绕刚出花的近花候选执行 X 形交叉双网
                     last_tracked_prev = None
                     last_tracked_cur = None
                     matched_track_streak = 0
@@ -2953,33 +2981,39 @@ class EndlessBot:
                         <= (280 * 280 if p0_near_flower else 420 * 420)
                     )
                     if p0_near_flower and not p1_near_p0:
-                        # 第 1 轮仅首候选在花旁、其余候选为远处首波噪点：沿「花心 -> 首候选」外抛方向垂直+前伸拦截
                         bx, by = _clamp_pt(active_pts[0][0], active_pts[0][1])
                         fdx, fdy = float(bx - cx), float(by - cy)
                         fdist = max(1.0, (fdx * fdx + fdy * fdy) ** 0.5)
                         fux, fuy = fdx / fdist, fdy / fdist
-                        sw_x1, sw_y1 = _clamp_pt(int(round(bx - fux * 45.0)), int(round(by - fuy * 45.0)))
-                        sw_x2, sw_y2 = _clamp_pt(int(round(bx + fux * 135.0)), int(round(by + fuy * 135.0)))
-                        action_desc = f"首轮近花外抛拦截 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
-                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=125, delay=False)
+                        fpx, fpy = -fuy, fux
+                        a1 = _clamp_pt(int(round(bx - fux * 40.0)), int(round(by - fuy * 40.0)))
+                        a2 = _clamp_pt(int(round(bx + fux * 150.0)), int(round(by + fuy * 150.0)))
+                        b1 = _clamp_pt(int(round(bx + fux * 45.0 - fpx * 95.0)), int(round(by + fuy * 45.0 - fpy * 95.0)))
+                        b2 = _clamp_pt(int(round(bx + fux * 45.0 + fpx * 95.0)), int(round(by + fuy * 45.0 + fpy * 95.0)))
+                        action_desc = f"首轮近花交叉双网 ({a1[0]},{a1[1]})->({a2[0]},{a2[1]}) + ({b1[0]},{b1[1]})->({b2[0]},{b2[1]})"
+                        _exec_swipe_segments([(a1[0], a1[1], a2[0], a2[1], 170), (b1[0], b1[1], b2[0], b2[1], 170)])
                         swiped_miss_pts.append((bx, by))
                     elif len(active_pts) >= 2 and p1_near_p0:
-                        # 存在 2 个距离合理的有效候选时，过点连扫两端各外延 35px
                         p1x, p1y = _clamp_pt(active_pts[0][0], active_pts[0][1])
                         p2x, p2y = _clamp_pt(active_pts[1][0], active_pts[1][1])
                         dd = max(1.0, ((p2x - p1x) ** 2 + (p2y - p1y) ** 2) ** 0.5)
                         ux, uy = (p2x - p1x) / dd, (p2y - p1y) / dd
-                        sw_x1, sw_y1 = _clamp_pt(int(round(p1x - ux * 35.0)), int(round(p1y - uy * 35.0)))
-                        sw_x2, sw_y2 = _clamp_pt(int(round(p2x + ux * 35.0)), int(round(p2y + uy * 35.0)))
-                        action_desc = f"双候选过点连扫 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
-                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=130, delay=False)
+                        px, py = -uy, ux
+                        a1 = _clamp_pt(int(round(p1x - ux * 40.0)), int(round(p1y - uy * 40.0)))
+                        a2 = _clamp_pt(int(round(p2x + ux * 40.0)), int(round(p2y + uy * 40.0)))
+                        mx, my = (p1x + p2x) * 0.5, (p1y + p2y) * 0.5
+                        b1 = _clamp_pt(int(round(mx - px * 95.0)), int(round(my - py * 95.0)))
+                        b2 = _clamp_pt(int(round(mx + px * 95.0)), int(round(my + py * 95.0)))
+                        action_desc = f"双候选交叉连扫 ({a1[0]},{a1[1]})->({a2[0]},{a2[1]}) + ({b1[0]},{b1[1]})->({b2[0]},{b2[1]})"
+                        _exec_swipe_segments([(a1[0], a1[1], a2[0], a2[1], 175), (b1[0], b1[1], b2[0], b2[1], 175)])
                     else:
-                        # 单有效候选且无可靠速度：以豆子本体为中心执行 190px 宽扫
                         bx, by = _clamp_pt(active_pts[0][0], active_pts[0][1])
-                        sw_x1, sw_y1 = _clamp_pt(bx - 95, by - 18)
-                        sw_x2, sw_y2 = _clamp_pt(bx + 95, by + 18)
-                        action_desc = f"中心过点宽扫 ({sw_x1},{sw_y1})->({sw_x2},{sw_y2})"
-                        self.adb.swipe(sw_x1, sw_y1, sw_x2, sw_y2, duration_ms=125, delay=False)
+                        a1 = _clamp_pt(bx - 105, by - 25)
+                        a2 = _clamp_pt(bx + 105, by + 25)
+                        b1 = _clamp_pt(bx + 105, by - 25)
+                        b2 = _clamp_pt(bx - 105, by + 25)
+                        action_desc = f"中心 X 形双网 ({a1[0]},{a1[1]})->({a2[0]},{a2[1]}) + ({b1[0]},{b1[1]})->({b2[0]},{b2[1]})"
+                        _exec_swipe_segments([(a1[0], a1[1], a2[0], a2[1], 170), (b1[0], b1[1], b2[0], b2[1], 170)])
                         swiped_miss_pts.append((bx, by))
 
                 logger.info(
@@ -3743,14 +3777,15 @@ class EndlessBot:
             elif (not self.is_boss_level) and ("right_flag" in self.profile.buttons):
                 flag_delay = max(0.0, float(self.bot_cfg.get("right_flag_delay_sec", 1.5)))
                 elapsed_hud = now_flag - flag_ref_ts
-                # 进度与窗口防误点：波次进度已推进 (>=5%) 或 HUD 就绪已超 18s 说明第一波已出，跳过防止误提前叫下波
+                # 进度与窗口防误点：波次进度已推进 (>=5%) 跳过；若明确进度仍为 0%（如开局先补了一次能量花耗时 10s），放宽窗口至 38s
                 prog_now: Optional[float] = self._last_stable_progress
                 if prog_now is None and self.profile.progress_bar_rect is not None:
                     direction = str(self.normal_feed_cfg.get("progress_direction", "right_to_left"))
                     prog_now = read_level_progress_percent(
                         latest_frame, self.profile.progress_bar_rect, direction=direction
                     )
-                if (prog_now is not None and prog_now >= 5.0) or elapsed_hud > 18.0:
+                max_flag_window = 38.0 if (prog_now is not None and prog_now < 1.0) else 18.0
+                if (prog_now is not None and prog_now >= 5.0) or elapsed_hud > max_flag_window:
                     logger.info(
                         "第 %d 关：波次已推进或已过开局窗口（进度=%s, HUD就绪%.1fs），跳过开局右侧旗子点击",
                         self.current_level,

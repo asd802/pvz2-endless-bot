@@ -422,6 +422,26 @@ class AdbClient:
         if delay:
             time.sleep(random.uniform(*self.action_delay_range))
 
+    def swipe_batch(
+        self,
+        segments: List[Tuple[int, int, int, int, int]],
+    ) -> None:
+        """在单次 adb shell 会话中顺序执行多段滑动（零额外进程拉起开销，专用于能量豆双线交叉拦网捕豆）。"""
+        if not segments:
+            return
+        cmds = [
+            f"input swipe {int(x1)} {int(y1)} {int(x2)} {int(y2)} {max(60, int(dur))}"
+            for x1, y1, x2, y2, dur in segments
+        ]
+        joined = "; ".join(cmds)
+        try:
+            self._run_raw(["shell", joined], timeout_sec=8.0)
+            logger.debug("执行极速交叉连扫 (%d 段): %s", len(segments), segments)
+        except AdbError as exc:
+            logger.warning("交叉连扫执行失败，降级为逐段滑动: %s", exc)
+            for x1, y1, x2, y2, dur in segments:
+                self.swipe(x1, y1, x2, y2, duration_ms=dur, delay=False)
+
     def get_foreground_package(self) -> str:
         """读取当前前台应用包名，用于判断游戏是否闪退或切回桌面。"""
         # 优先使用 dumpsys window，兼容 Android 7 ~ Android 14
