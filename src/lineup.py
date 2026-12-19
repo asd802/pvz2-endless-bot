@@ -1039,6 +1039,36 @@ class LineupManager:
             return str(out_path)
         return ""
 
+    def count_monitored_cells_by_column(
+        self,
+        columns_1based: List[int],
+        skip_cells: Optional[set] = None,
+    ) -> Dict[int, int]:
+        """统计指定列（1~9）当前参与战斗受损检测的有效植物格总数（与 detect_damaged_cells_in_columns 口径严格一致）。"""
+        counts: Dict[int, int] = {}
+        if self.snapshot is None or not columns_1based:
+            return counts
+
+        target_cols = {int(c) - 1 for c in columns_1based if 1 <= int(c) <= 9}
+        if not target_cols:
+            return counts
+
+        ignored_slots = self._get_ignored_replant_slots()
+        skipped = skip_cells or set()
+        for key_str, spec in self.snapshot.cells.items():
+            if not spec.monitored or spec.col not in target_cols:
+                continue
+            if (spec.row, spec.col) in skipped:
+                continue
+            # 跳过纯忽略补种卡槽（如底层瓷砖萝卜）与无基准小图的格子
+            if spec.slot_indices and not [s for s in spec.slot_indices if s not in ignored_slots]:
+                continue
+            if key_str not in self._cell_patches:
+                continue
+            col_1b = spec.col + 1
+            counts[col_1b] = counts.get(col_1b, 0) + 1
+        return counts
+
     def detect_damaged_cells_in_columns(
         self,
         frame: np.ndarray,

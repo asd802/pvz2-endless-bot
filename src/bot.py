@@ -167,8 +167,8 @@ class EndlessBot:
         self._stage_clear_dedup_until: float = 0.0
         # 当前关卡连续未通过次数（过关或人工接管恢复后清零）
         self._level_fail_streak: int = 0
-        # 战斗中重点监控列各格子连续命中受损的次数映射: (row, col) -> 连续命中数
-        self._battle_damage_hits: Dict[Tuple[int, int], int] = {}
+        # 战斗中各监控列连续“存活植物数不足”命中帧数计数: 列号(1~9) -> 连续命中帧数
+        self._battle_col_damage_hits: Dict[int, int] = {}
         # 战斗中各行小推车连续低于阈值的命中次数映射: row -> 连续命中数（防单帧横幅/阳光/特效误判）
         self._battle_mower_miss_hits: Dict[int, int] = {}
         # 标记本关小推车基线是否已在开局画面稳定后锁定
@@ -264,7 +264,7 @@ class EndlessBot:
         self._battle_started_at = 0.0
         self._battle_initial_mowers = None
         self._mowers_baseline_locked = False
-        self._battle_damage_hits.clear()
+        self._battle_col_damage_hits.clear()
         self._battle_mower_miss_hits.clear()
         self._pending_replant_cells.clear()
         self._battle_replanted_count = 0
@@ -321,6 +321,48 @@ class EndlessBot:
             return f"{self.world_cfg.save_name} / {self.world_cfg.world_name}"
         return self.lineup_manager.lineup_name
 
+    def _get_watch_column_min_alive(self) -> Dict[int, int]:
+        """解析按列配置的最少存活植物数映射 {列号(1~9): 最少存活棵数(1~5)}。
+
+        兼容逻辑：
+        - 新配置存在 safety.watch_column_min_alive 时，按各列设定值生效（0 或缺省表示不监控）；
+        - 旧配置无此字段时，自动将 safety.watch_damage_columns 中的每列映射为 5（按该列实际绑定总数封顶，即掉 1 棵即重开）。
+        """
+        raw_map = self.safety_cfg.get("watch_column_min_alive", None)
+        result: Dict[int, int] = {}
+        if isinstance(raw_map, dict):
+            for k, v in raw_map.items():
+                try:
+                    col = int(k)
+                    min_alive = int(v)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= col <= 9 and min_alive >= 1:
+                    result[col] = min(5, min_alive)
+            return result
+
+        # 兼容旧版 watch_damage_columns（默认第 2 列掉 1 棵重开）
+        raw_cols = self.safety_cfg.get("watch_damage_columns", [2])
+        if isinstance(raw_cols, list):
+            for c in raw_cols:
+                try:
+                    col = int(c)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= col <= 9:
+                    result[col] = 5
+        return result
+
+    def _format_watch_column_rules(self) -> str:
+        """将按列最少存活重开规则格式化为紧凑中文摘要（如 '2列<5,4列<3' 或 '关'）。"""
+        rules = self._get_watch_column_min_alive()
+        if not rules:
+            return "关"
+        body = ",".join(f"{col}列<{cnt}" for col, cnt in sorted(rules.items()))
+        if bool(self.safety_cfg.get("watch_damage_boss_only", False)):
+            return f"仅Boss({body})"
+        return body
+
     def _format_active_config_summary(self) -> str:
         """生成当前内存生效的关键运行参数摘要，供启动日志与热更新日志核对。"""
         snap = self.lineup_manager.snapshot
@@ -347,7 +389,7 @@ class EndlessBot:
             f",Boss列={boss_replant_cols or '过关再补'}" if boss_replant_on else ""
         )
         ign_slots = list(self.lineup_cfg.get("ignore_replant_slots", []))
-        watch_cols = list(self.safety_cfg.get("watch_damage_columns", [2]))
+        watch_desc = self._format_watch_column_rules()
         return (
             f"第{self.current_level}/{int(self.bot_cfg.get('max_level', 149))}关"
             f"(每{int(self.bot_cfg.get('boss_every_n_levels', 5))}关Boss) | "
@@ -368,7 +410,7 @@ class EndlessBot:
             f"安全(二倍速={'开' if self.bot_cfg.get('auto_speed_up', True) else '关(1x)'},"
             f"右侧旗子={'开' if self.bot_cfg.get('click_right_flag_on_start', False) else '关'},"
             f"推车={'开' if self.safety_cfg.get('monitor_lawnmowers', True) else '关'},"
-            f"后排列={watch_cols},"
+            f"列重开={watch_desc},"
             f"重开={'强退APP' if str(self.safety_cfg.get('restart_method', 'pause_restart')).strip().lower() == 'force_stop' else '局内重开'},"
             f"轮询={float(self.bot_cfg.get('poll_interval_sec', 2.0)):.1f}s)"
         )
@@ -486,7 +528,7 @@ class EndlessBot:
         """
         need_replant = bool(self.lineup_cfg.get("enabled", True))
         need_mower = bool(self.safety_cfg.get("monitor_lawnmowers", True)) and bool(self.profile.lawnmower_rects)
-        need_watch = bool(self.safety_cfg.get("watch_damage_columns", []))
+        need_watch = bool(self._get_watch_column_min_alive())
         if not (need_replant or need_mower or need_watch):
             return False
 
@@ -1228,7 +1270,7 @@ class EndlessBot:
                 aborted_by_level_end = True
                 logger.info("第 %d 关换植物后检测到关卡已结束/失败，跳过异常帧基准更新", self.current_level)
                 break
-            self._battle_damage_hits.pop((task.row, task.col), None)
+            self._battle_col_damage_hits.pop(task.col + 1, None)
             if mode == "swap":
                 is_temp_boss_empty = (task.trigger == "boss" and task.restore_on_other_level and desired_slot == 0)
                 self.lineup_manager.update_single_cell_after_swap(
@@ -2934,31 +2976,39 @@ class EndlessBot:
             logger.info("第 %d 关开局阵型体检通过：所有受监控格子均完好。", self.current_level)
             return True, latest_frame
 
-        # 安全拦截：若扫出的缺失格中命中后排监控列（>=2 格同时全空，或 Boss 关进战已超 12s 说明系本关刚被僵王摧毁），
-        # 直接触发局内重开本关，绝不把被炸光的后排塞进补阵队列傻补几十秒并屏蔽安全监控！
-        watch_cols_0 = {
-            int(c) - 1
-            for c in self.safety_cfg.get("watch_damage_columns", [2])
-            if str(c).isdigit() and 1 <= int(c) <= 9
-        }
-        watch_missing = [m for m in missing if m.col in watch_cols_0]
-        if watch_missing and (
-            len(watch_missing) >= 2
-            or (self.is_boss_level and (time.time() - self._battle_started_at >= 12.0))
-        ):
-            pos_w = "、".join(f"{m.row + 1}行{m.col + 1}列" for m in watch_missing)
-            logger.warning(
-                "第 %d 关开局补阵扫描发现后排监控列严重受损（%d 格缺失：%s，总缺 %d 格），判定防线已遭摧毁，直接触发重开本关！",
-                self.current_level,
-                len(watch_missing),
-                pos_w,
-                len(missing),
-            )
-            keep_going = self._handle_level_retry_or_halt(
-                reason=f"补阵扫描检出后排监控列受损（{pos_w}，总缺 {len(missing)} 格）",
-                alert_key="replant_watch_col_damage",
-            )
-            return keep_going, None
+        # 安全拦截：按配置的【每列最少存活植物数】复核本次补阵扫描结果；
+        # 若任一监控列存活数已低于设定下限且属防线重创（该列缺>=2格，或 Boss 关进战超 12s 说明刚被僵王摧毁），直接重开本关！
+        watch_min_map = self._get_watch_column_min_alive()
+        watch_boss_only = bool(self.safety_cfg.get("watch_damage_boss_only", False))
+        if watch_min_map and (self.is_boss_level or not watch_boss_only):
+            col_totals = self.lineup_manager.count_monitored_cells_by_column(list(watch_min_map.keys()))
+            breached_notes: List[str] = []
+            for col_1b, req_min in sorted(watch_min_map.items()):
+                col_total = col_totals.get(col_1b, 0)
+                if col_total <= 0:
+                    continue
+                eff_min = min(req_min, col_total)
+                col_miss = [m for m in missing if m.col + 1 == col_1b]
+                alive_now = max(0, col_total - len(col_miss))
+                if alive_now < eff_min and (
+                    len(col_miss) >= 2
+                    or (self.is_boss_level and (time.time() - self._battle_started_at >= 12.0))
+                ):
+                    cells_s = "、".join(f"{m.row + 1}行{m.col + 1}列" for m in col_miss)
+                    breached_notes.append(f"第{col_1b}列仅剩{alive_now}/{col_total}棵(<{eff_min}棵，缺:{cells_s})")
+            if breached_notes:
+                summary_b = "；".join(breached_notes)
+                logger.warning(
+                    "第 %d 关开局补阵扫描发现监控列存活植物不足（%s，总缺 %d 格），直接触发重开本关！",
+                    self.current_level,
+                    summary_b,
+                    len(missing),
+                )
+                keep_going = self._handle_level_retry_or_halt(
+                    reason=f"补阵扫描检出列存活不足：{summary_b}",
+                    alert_key="replant_watch_col_damage",
+                )
+                return keep_going, None
 
         max_auto = int(self.lineup_cfg.get("max_auto_replant_cells", 10))
         if len(missing) > max_auto:
@@ -3617,45 +3667,70 @@ class EndlessBot:
                     [r + 1 for r in self._battle_initial_mowers],
                 )
 
-        # 安全防线 2.2：后排重点列（默认第 2 列）受损监控；Boss 关逐格换植物期间照常开启（仅排除正在换植物的格），达标立刻暂停重开
-        watch_cols = list(self.safety_cfg.get("watch_damage_columns", [2]))
+        # 安全防线 2.2：按列统计存活植物数（任一设定的列存活数 < 设定最少棵数，连续命中 N 帧即触发局内重开）
+        # 支持每列独立设置最少存活棵数（如第2列<5棵重开、第4列<3棵重开）与可选“仅Boss关生效”
+        watch_min_map = self._get_watch_column_min_alive()
+        watch_boss_only = bool(self.safety_cfg.get("watch_damage_boss_only", False))
+        watch_scope_ok = self.is_boss_level or (not watch_boss_only)
         confirm_needed = max(1, int(self.safety_cfg.get("damage_confirm_frames", 2)))
         damage_watch_ready = start_scan_done or (
             self.is_boss_level and speed_ready and (now - self._battle_started_at >= start_replant_delay + 2.0)
         )
-        if damage_watch_ready and watch_cols:
+        if damage_watch_ready and watch_scope_ok and watch_min_map:
+            watch_cols_1b = sorted(watch_min_map.keys())
             skip_watch_keys = {(it.missing.row, it.missing.col) for it in self._pending_replant_cells} | pending_swap_cells
+            col_totals = self.lineup_manager.count_monitored_cells_by_column(watch_cols_1b)
             damaged_cells = [
                 m
-                for m in self.lineup_manager.detect_damaged_cells_in_columns(latest_frame, watch_cols)
+                for m in self.lineup_manager.detect_damaged_cells_in_columns(latest_frame, watch_cols_1b)
                 if (m.row, m.col) not in skip_watch_keys
             ]
-            damaged_keys = {(m.row, m.col) for m in damaged_cells}
-            for prev_key in list(self._battle_damage_hits.keys()):
-                if prev_key not in damaged_keys:
-                    del self._battle_damage_hits[prev_key]
-            confirmed = []
+            damaged_by_col: Dict[int, List[MissingCell]] = {}
             for m in damaged_cells:
-                pos = (m.row, m.col)
-                hits = self._battle_damage_hits.get(pos, 0) + 1
-                self._battle_damage_hits[pos] = hits
+                damaged_by_col.setdefault(m.col + 1, []).append(m)
+
+            breached_cols: Dict[int, Tuple[int, int, int, List[MissingCell]]] = {}
+            for col_1b, req_min in sorted(watch_min_map.items()):
+                col_total = col_totals.get(col_1b, 0)
+                if col_total <= 0:
+                    continue
+                # 有效下限不超过该列满阵实际有效植物总数，避免未种满 5 棵的列误判重开
+                eff_min = min(req_min, col_total)
+                col_dmg = damaged_by_col.get(col_1b, [])
+                alive_now = max(0, col_total - len(col_dmg))
+                if alive_now < eff_min:
+                    breached_cols[col_1b] = (alive_now, col_total, eff_min, col_dmg)
+
+            # 清理本帧已恢复达标的列计数，按列累计连续不足帧数
+            for prev_col in list(self._battle_col_damage_hits.keys()):
+                if prev_col not in breached_cols:
+                    del self._battle_col_damage_hits[prev_col]
+
+            confirmed_notes: List[str] = []
+            for col_1b, (alive_now, col_total, eff_min, col_dmg) in sorted(breached_cols.items()):
+                hits = self._battle_col_damage_hits.get(col_1b, 0) + 1
+                self._battle_col_damage_hits[col_1b] = hits
+                dmg_brief = "、".join(
+                    f"{m.row + 1}行{m.col + 1}列(sim={m.baseline_sim:.2f}/emp={m.empty_sim:.2f}/det={m.detail_ratio:.2f})"
+                    for m in col_dmg
+                )
                 logger.info(
-                    "监控列植物疑似受损 (%d行%d列): sim=%.3f, empty_sim=%.3f, det=%.2f, 连续命中=%d/%d",
-                    m.row + 1,
-                    m.col + 1,
-                    m.baseline_sim,
-                    m.empty_sim,
-                    m.detail_ratio,
+                    "监控列第 %d 列存活植物不足：当前存活 %d/%d 棵 (< 最少 %d 棵，受损: %s) | 连续命中=%d/%d",
+                    col_1b,
+                    alive_now,
+                    col_total,
+                    eff_min,
+                    dmg_brief,
                     hits,
                     confirm_needed,
                 )
                 if hits >= confirm_needed:
-                    confirmed.append(m)
+                    short_cells = "、".join(f"{m.row + 1}行{m.col + 1}列" for m in col_dmg)
+                    confirmed_notes.append(f"第{col_1b}列仅剩{alive_now}/{col_total}棵(<{eff_min}棵，受损:{short_cells})")
 
-            if confirmed:
-                pos_str = "、".join(f"{m.row + 1}行{m.col + 1}列" for m in confirmed)
+            if confirmed_notes:
                 return self._handle_level_retry_or_halt(
-                    reason=f"监控列（{watch_cols}列）植物受损/缺失：{pos_str}",
+                    reason="；".join(confirmed_notes),
                     alert_key="column_damage",
                 )
 
@@ -4082,7 +4157,7 @@ class EndlessBot:
         lily_desc = ",".join(f"#{s}" for s in lily_slots) if lily_slots else "未设置"
         raw_reserve = int(self.boss_cfg.get("plant_food_target_reserve", 0))
         reserve_desc = "补满全部豆槽" if raw_reserve <= 0 else f"补至 {raw_reserve} 颗"
-        watch_cols = list(self.safety_cfg.get("watch_damage_columns", [2]))
+        watch_desc = self._format_watch_column_rules()
         normal_feed_on = bool(self.normal_feed_cfg.get("enabled", False))
         normal_feed_desc = (
             f"开启 (区间={self._parse_normal_feed_ranges()}, 上限={int(self.normal_feed_cfg.get('max_feeds_per_level', 2))}次)"
@@ -4097,7 +4172,7 @@ class EndlessBot:
                 f"起始关数: 第 {self.current_level} 关 | 目标最终关: 第 {max_level} 关\n"
                 f"能量花卡槽: {lily_desc} (普通关不满即补: {reserve_desc} | Boss关没豆应急补)\n"
                 f"普通关进度喂豆: {normal_feed_desc}\n"
-                f"后排重开监控列: 第 {watch_cols} 列 | 防卡死看门狗: {int(watchdog_sec // 60)} 分钟"
+                f"按列存活重开规则: {watch_desc} | 防卡死看门狗: {int(watchdog_sec // 60)} 分钟"
             ),
             force=True,
         )
